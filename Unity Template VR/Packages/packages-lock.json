@@ -1,5 +1,23 @@
 {
   "dependencies": {
+    "com.dbrizov.naughtyattributes": {
+      "version": "https://github.com/dbrizov/NaughtyAttributes.git#upm",
+      "depth": 0,
+      "source": "git",
+      "dependencies": {},
+      "hash": "b11d62b28c5fcbe242988f9f8d451deb925cf23b"
+    },
+    "com.simple.localization": {
+      "version": "https://github.com/project-SIMPLE/com.simple.localization.git",
+      "depth": 0,
+      "source": "git",
+      "dependencies": {
+        "com.unity.ugui": "2.0.0",
+        "com.unity.modules.audio": "1.0.0",
+        "com.unity.modules.unitywebrequest": "1.0.0"
+      },
+      "hash": "d10641b6998a3651478c94ddd0f5608f4cfc1a39"
+    },
     "com.unity.burst": {
       "version": "1.8.27",
       "depth": 2,
