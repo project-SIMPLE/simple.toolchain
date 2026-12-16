@@ -9,9 +9,7 @@ MonoBehaviour:
   m_GameObject: {fileID: 0}
   m_Enabled: 1
   m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 413f1bf5c8b1ad34581f6e397b3e5264, type: 3}
+  m_Script: {fileID: 11500000, guid: a97c700e49348254491fa1d302d33ebe, type: 3}
   m_Name: ColorTexts
-  m_EditorClassIdentifier: Assembly-CSharp::ColorTexts
-  colorTexts:
-  - text: Training Section
-    color: {r: 1, g: 0, b: 0, a: 1}
+  m_EditorClassIdentifier: Simple.Localization.Runtime::ColorTexts
+  colorTexts: []
