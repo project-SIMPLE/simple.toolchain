@@ -1,29 +1,16 @@
 /*
  * PolyExtruderLight.cs
  *
- * Description: Lightweight implementation of the original PolyExtruder.cs class
- * combining the three original meshes (bottom, top, surround) into one mesh at runtime.
- *
- * New in this version:
- * - Accepts a custom Material.
- * - Falls back to "Universal Render Pipeline/Lit" if no material is provided.
- * - Applies the provided color to the final material.
- *
- * ATTENTION: No holes-support in polygon extrusion (Prism 3D) implemented!
- *
- * Supported Unity version: 2022.3.20f1 Personal (tested)
- *
- * Version: 2024.11
- * Author: Nico Reski
- * GitHub: https://github.com/nicoversity
- *
+ * Optimized lightweight implementation combining bottom, top, and surround
+ * into a single reusable Mesh without temporary GameObjects, duplicate
+ * triangulation, or per-object Material leaks.
  */
 
-using UnityEngine;
 using System.Collections.Generic;
+using Unity.Burst;
 using Unity.Collections;
 using Unity.Jobs;
-using Unity.Burst;
+using UnityEngine;
 
 public class PolyExtruderLight : MonoBehaviour
 {
@@ -38,21 +25,36 @@ public class PolyExtruderLight : MonoBehaviour
     [Header("Material Configuration")]
     public string fallbackShader = "Universal Render Pipeline/Lit";
 
-    // Custom or fallback material reference.
+    // Custom material reference (may be null to use cached shared fallback)
     private Material prismMaterial;
 
     private static readonly float DEFAULT_BOTTOM_Y = 0.0f;
     private static readonly float DEFAULT_TOP_Y = 1.0f;
+    private const int BurstJobVertexThreshold = 256;
     private float extrusionHeightY = 1.0f;
 
     // Original polygon vertices (2D)
     private Vector2[] originalPolygonVertices;
     public Vector2[] OriginalPolygonVertices { get { return originalPolygonVertices; } }
 
-    // Cached component references
+    // Cached component & mesh references
     private Transform prismTransform;
     private MeshFilter prismMeshFilter;
     private MeshRenderer prismMeshRenderer;
+    private Mesh prismMesh;
+
+    // Shared static caches to avoid GPU material leaks and per-call allocations
+    private static readonly Dictionary<string, Material> FallbackMaterialCache = new Dictionary<string, Material>();
+    private static readonly Dictionary<(string, uint), Material> EditModeColorMaterialCache = new Dictionary<(string, uint), Material>();
+    private static MaterialPropertyBlock sharedPropertyBlock;
+    private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+    private static readonly int ColorId = Shader.PropertyToID("_Color");
+    private static readonly List<List<Vector2>> EmptyHoles = new List<List<Vector2>>(0);
+
+    // Reusable scratch buffers for mesh construction (main thread only)
+    private static readonly List<Vector2> ScratchPoints2D = new List<Vector2>(64);
+    private static readonly List<Vector3> ScratchVertices = new List<Vector3>(256);
+    private static readonly List<int> ScratchIndices = new List<int>(512);
 
     #endregion
 
@@ -109,14 +111,26 @@ public class PolyExtruderLight : MonoBehaviour
 
     #endregion
 
+    #region Lifecycle
+
+    private void OnDestroy()
+    {
+        if (prismMesh != null)
+        {
+            SafeDestroy(prismMesh);
+            prismMesh = null;
+        }
+    }
+
+    #endregion
+
     #region MeshCreator
 
     /// <summary>
-    /// Create a prism based on the input parameters, combining everything into a single mesh.
+    /// Create a prism based on the input parameters, building directly into a single mesh.
     /// </summary>
     public void createPrism(string prismName, float height, Vector2[] vertices, Color32 color, Material mat = null)
     {
-        // Store data.
         this.prismName = prismName;
         this.extrusionHeightY = height;
         this.originalPolygonVertices = vertices;
@@ -124,11 +138,15 @@ public class PolyExtruderLight : MonoBehaviour
         this.polygonArea = 0.0f;
         this.polygonCentroid = Vector2.zero;
         this.prismTransform = this.transform;
-        this.prismMeshFilter = this.gameObject.AddComponent<MeshFilter>();
-        this.prismMeshRenderer = this.gameObject.AddComponent<MeshRenderer>();
-
-        // Store the custom material (may be null)
+        this.prismMeshFilter = this.gameObject.GetComponent<MeshFilter>() ?? this.gameObject.AddComponent<MeshFilter>();
+        this.prismMeshRenderer = this.gameObject.GetComponent<MeshRenderer>() ?? this.gameObject.AddComponent<MeshRenderer>();
         this.prismMaterial = mat;
+
+        if (vertices == null || vertices.Length < 3)
+        {
+            Debug.LogWarning("[PolyExtruderLight] createPrism failed. Not enough vertices for prism: " + this.prismName);
+            return;
+        }
 
         // Ensure vertices are clockwise
         if (!areVerticesOrderedClockwise(this.originalPolygonVertices))
@@ -145,11 +163,21 @@ public class PolyExtruderLight : MonoBehaviour
         }
     }
 
-    /// <summary>
-    /// Determine whether the input vertices are ordered clockwise using a Burst job.
-    /// </summary>
     private bool areVerticesOrderedClockwise(Vector2[] vertices)
     {
+        int len = vertices.Length;
+        if (len < BurstJobVertexThreshold)
+        {
+            float sum = 0f;
+            for (int i = 0; i < len; i++)
+            {
+                Vector2 vCurr = vertices[i];
+                Vector2 vNext = vertices[(i + 1) % len];
+                sum += (vNext.x - vCurr.x) * (vNext.y + vCurr.y);
+            }
+            return sum >= 0f;
+        }
+
         NativeArray<Vector2> nativeVertices = new NativeArray<Vector2>(vertices, Allocator.TempJob);
         NativeArray<float> result = new NativeArray<float>(1, Allocator.TempJob);
         var job = new AreVerticesClockwiseJob
@@ -164,122 +192,164 @@ public class PolyExtruderLight : MonoBehaviour
         return edgesSum >= 0f;
     }
 
-    /// <summary>
-    /// Calculate area and centroid of the polygon (2D) using a Burst job.
-    /// </summary>
     private bool calculateAreaAndCentroid(Vector2[] vertices)
     {
-        NativeArray<Vector2> nativeVertices = new NativeArray<Vector2>(vertices, Allocator.TempJob);
-        NativeArray<float> results = new NativeArray<float>(3, Allocator.TempJob); // [0]: doubleArea, [1]: centroidX, [2]: centroidY
+        float doubleArea = 0f;
+        float centroidX = 0f;
+        float centroidY = 0f;
+        int len = vertices.Length;
 
-        var job = new CalculateAreaCentroidJob
+        if (len < BurstJobVertexThreshold)
         {
-            vertices = nativeVertices,
-            results = results
-        };
-        job.Run();
+            for (int i = 0; i < len; i++)
+            {
+                Vector2 vCurr = vertices[i];
+                Vector2 vNext = vertices[(i + 1) % len];
+                float cross = vCurr.x * vNext.y - vNext.x * vCurr.y;
+                doubleArea += cross;
+                centroidX += (vCurr.x + vNext.x) * cross;
+                centroidY += (vCurr.y + vNext.y) * cross;
+            }
+        }
+        else
+        {
+            NativeArray<Vector2> nativeVertices = new NativeArray<Vector2>(vertices, Allocator.TempJob);
+            NativeArray<float> results = new NativeArray<float>(3, Allocator.TempJob);
 
-        float doubleArea = results[0];
-        float centroidX = results[1];
-        float centroidY = results[2];
+            var job = new CalculateAreaCentroidJob
+            {
+                vertices = nativeVertices,
+                results = results
+            };
+            job.Run();
 
-        // Compute absolute area.
-        float polygonArea = (doubleArea < 0f) ? -0.5f * doubleArea : 0.5f * doubleArea;
-        this.polygonArea = polygonArea;
+            doubleArea = results[0];
+            centroidX = results[1];
+            centroidY = results[2];
 
-        // The centroid formula: divide by (3 * doubleArea). (The sign cancels out.)
+            results.Dispose();
+            nativeVertices.Dispose();
+        }
+
+        float area = (doubleArea < 0f) ? -0.5f * doubleArea : 0.5f * doubleArea;
+        this.polygonArea = area;
+
         float sixTimesArea = doubleArea * 3f;
-        bool valid = !Mathf.Approximately(polygonArea, 0f);
+        bool valid = !Mathf.Approximately(area, 0f);
         if (valid)
         {
             this.polygonCentroid = new Vector2(centroidX / sixTimesArea, centroidY / sixTimesArea);
         }
 
-        results.Dispose();
-        nativeVertices.Dispose();
         return valid;
     }
 
-    /// <summary>
-    /// Create bottom, top, and surrounding meshes, then combine them into a single mesh.
-    /// </summary>
     private void initPrism()
     {
-        CombineMesh();
-
-        // Apply a valid material.
+        BuildCombinedMesh();
         applyFinalMaterial();
-
-        // Adjust final transforms.
         updateHeight(this.extrusionHeightY);
         updateColor(this.prismColor);
         setAnchorPosToCentroid();
     }
 
-    /// <summary>
-    /// Rebuild mesh from vertices and indices.
-    /// </summary>
-    private void redrawMesh(Mesh mesh, List<Vector3> vertices, List<int> indices)
-    {
-        mesh.Clear();
-        mesh.vertices = vertices.ToArray();
-        mesh.triangles = indices.ToArray();
-        mesh.RecalculateNormals();
-        mesh.RecalculateBounds();
-    }
-
-    /// <summary>
-    /// Assign the final material to the combined mesh.
-    /// </summary>
     private void applyFinalMaterial()
     {
         if (this.prismMaterial != null)
         {
             this.prismMeshRenderer.sharedMaterial = this.prismMaterial;
+            return;
         }
-        else
+
+        this.prismMeshRenderer.sharedMaterial = GetOrCreateFallbackMaterial(fallbackShader);
+    }
+
+    private static Material GetOrCreateFallbackMaterial(string shaderName)
+    {
+        if (string.IsNullOrEmpty(shaderName))
+            shaderName = "Universal Render Pipeline/Lit";
+
+        if (FallbackMaterialCache.TryGetValue(shaderName, out Material cached) && cached != null)
         {
-            Material fallbackMat = new Material(Shader.Find(fallbackShader));
-            this.prismMeshRenderer.sharedMaterial = fallbackMat;
+            return cached;
         }
+
+        Shader shader = Shader.Find(shaderName) ?? Shader.Find("Standard");
+        Material mat = new Material(shader);
+        mat.name = "PolyExtruder_SharedFallback";
+        FallbackMaterialCache[shaderName] = mat;
+        return mat;
     }
 
     #endregion
 
     #region MeshManipulator
 
-    /// <summary>
-    /// Adjusts the prism’s extrusion height by scaling the y-axis.
-    /// </summary>
     public void updateHeight(float height)
     {
         if (!Mathf.Approximately(this.extrusionHeightY, height))
         {
             this.extrusionHeightY = height;
         }
+        if (this.prismTransform == null)
+            this.prismTransform = this.transform;
         this.prismTransform.localScale = new Vector3(1f, this.extrusionHeightY, 1f);
     }
 
-    /// <summary>
-    /// Updates the color of the prism’s material.
-    /// </summary>
     public void updateColor(Color32 color)
     {
-        if (!this.prismColor.Equals(color))
+        this.prismColor = color;
+
+        if (this.prismMeshRenderer == null)
+            this.prismMeshRenderer = this.GetComponent<MeshRenderer>();
+
+        if (this.prismMeshRenderer == null) return;
+
+        // In Edit Mode (e.g. GAMA Geometry Loader), MaterialPropertyBlock is not serialized into scenes.
+        // Cache one material per (shader, color) when using the fallback material so colors persist cleanly
+        // without mutating any user-supplied custom Material asset.
+        if (!Application.isPlaying && this.prismMaterial == null)
         {
-            this.prismColor = color;
+            string shaderKey = string.IsNullOrEmpty(fallbackShader) ? "Universal Render Pipeline/Lit" : fallbackShader;
+            uint colorKey = ((uint)color.r << 24) | ((uint)color.g << 16) | ((uint)color.b << 8) | color.a;
+            var cacheKey = (shaderKey, colorKey);
+
+            if (!EditModeColorMaterialCache.TryGetValue(cacheKey, out Material editMat) || editMat == null)
+            {
+                Shader shader = Shader.Find(shaderKey) ?? Shader.Find("Standard");
+                editMat = new Material(shader);
+                editMat.name = $"PolyExtruder_{color.r}_{color.g}_{color.b}_{color.a}";
+                Color c = color;
+                if (editMat.HasProperty(BaseColorId)) editMat.SetColor(BaseColorId, c);
+                if (editMat.HasProperty(ColorId)) editMat.SetColor(ColorId, c);
+                EditModeColorMaterialCache[cacheKey] = editMat;
+            }
+            this.prismMeshRenderer.sharedMaterial = editMat;
+            return;
         }
-        
-        // [CORRIGÉ] : Utilisation de sharedMaterial au lieu de material pour éviter une fuite d'instances de matériaux en mode Edition.
-        if (this.prismMeshRenderer != null && this.prismMeshRenderer.sharedMaterial != null)
+
+        if (sharedPropertyBlock == null)
+            sharedPropertyBlock = new MaterialPropertyBlock();
+
+        // At runtime, use MaterialPropertyBlock so shared materials/assets are never mutated or leaked.
+        this.prismMeshRenderer.GetPropertyBlock(sharedPropertyBlock);
+        Color linearColor = color;
+        Material mat = this.prismMeshRenderer.sharedMaterial;
+        if (mat != null)
         {
-            this.prismMeshRenderer.sharedMaterial.color = this.prismColor;
+            if (mat.HasProperty(BaseColorId))
+                sharedPropertyBlock.SetColor(BaseColorId, linearColor);
+            if (mat.HasProperty(ColorId))
+                sharedPropertyBlock.SetColor(ColorId, linearColor);
         }
+        else
+        {
+            sharedPropertyBlock.SetColor(BaseColorId, linearColor);
+            sharedPropertyBlock.SetColor(ColorId, linearColor);
+        }
+        this.prismMeshRenderer.SetPropertyBlock(sharedPropertyBlock);
     }
 
-    /// <summary>
-    /// Repositions the prism so that its centroid is at (x,z) = (centroid.x, centroid.y).
-    /// </summary>
     private void setAnchorPosToCentroid()
     {
         this.gameObject.transform.localPosition = new Vector3(
@@ -288,18 +358,10 @@ public class PolyExtruderLight : MonoBehaviour
             this.polygonCentroid.y);
     }
 
-    /// <summary>
-    /// Update the mesh of the prism.
-    /// </summary>
-    private void CreateCombinedMesh()
-    {
-        CombineMesh();
-
-        setAnchorPosToCentroid();
-    }
-
     public void updatePrism(MeshFilter meshFilter, Vector2[] vertices)
     {
+        if (vertices == null || vertices.Length < 3) return;
+
         this.originalPolygonVertices = vertices;
         this.prismMeshFilter = meshFilter;
 
@@ -308,7 +370,8 @@ public class PolyExtruderLight : MonoBehaviour
 
         if (calculateAreaAndCentroid(this.originalPolygonVertices))
         {
-            CreateCombinedMesh();
+            BuildCombinedMesh();
+            setAnchorPosToCentroid();
         }
         else
         {
@@ -319,131 +382,125 @@ public class PolyExtruderLight : MonoBehaviour
     #endregion
 
     /// <summary>
-    /// Create and combine small meshes into a single mesh.
+    /// Builds bottom, surround, and top geometry directly into a single reusable Mesh
+    /// with one triangulation pass and zero temporary GameObjects.
     /// </summary>
-    private void CombineMesh()
+    private void BuildCombinedMesh()
     {
-        // [CORRIGÉ] : Création explicite de new Mesh() et assignation à sharedMesh pour éviter l'erreur .mesh
-        GameObject goB = new GameObject();
-        goB.transform.parent = this.transform;
-        MeshFilter mfB = goB.AddComponent<MeshFilter>();
-        Mesh bottomMesh = new Mesh();
-        mfB.sharedMesh = bottomMesh; 
+        int origCount = originalPolygonVertices.Length;
+        ScratchPoints2D.Clear();
+        if (ScratchPoints2D.Capacity < origCount)
+            ScratchPoints2D.Capacity = origCount;
 
-        GameObject goT = new GameObject();
-        goT.transform.parent = this.transform;
-        MeshFilter mfT = goT.AddComponent<MeshFilter>();
-        Mesh topMesh = new Mesh();
-        mfT.sharedMesh = topMesh;
-
-        GameObject goS = new GameObject();
-        goS.transform.parent = this.transform;
-        MeshFilter mfS = goS.AddComponent<MeshFilter>();
-        Mesh surroundMesh = new Mesh();
-        mfS.sharedMesh = surroundMesh;
-
-        // Triangulate bottom.
-        List<Vector2> pointsB = new List<Vector2>();
-        for (int i = 0; i < originalPolygonVertices.Length; i++)
-            pointsB.Add(originalPolygonVertices[i] - polygonCentroid);
-
-        List<List<Vector2>> holesB = new List<List<Vector2>>();
-
-        Triangulation.triangulate(pointsB, holesB, DEFAULT_BOTTOM_Y,
-                                  out List<int> indicesB, out List<Vector3> verticesB);
-        redrawMesh(bottomMesh, verticesB, indicesB);
-
-        // Flip bottom polygon so it's visible from outside.
-        goB.transform.localScale = new Vector3(-1f, -1f, -1f);
-        goB.transform.localRotation = Quaternion.Euler(0f, 180f, 0f);
-
-        // Triangulate top.
-        List<Vector2> pointsT = new List<Vector2>();
-        for (int i = 0; i < originalPolygonVertices.Length; i++)
-            pointsT.Add(originalPolygonVertices[i] - polygonCentroid);
-
-        List<List<Vector2>> holesT = new List<List<Vector2>>();
-        Triangulation.triangulate(pointsT, holesT, DEFAULT_TOP_Y,
-                                  out List<int> indicesT, out List<Vector3> verticesT);
-        redrawMesh(topMesh, verticesT, indicesT);
-
-        // Triangulate surround.
-        List<Vector3> verticesS = new List<Vector3>();
-        List<int> indicesS = new List<int>();
-
-        // The bottom set.
-        foreach (Vector2 vb in pointsB)
-            verticesS.Add(new Vector3(vb.x, DEFAULT_BOTTOM_Y, vb.y));
-
-        // The top set.
-        foreach (Vector2 vt in pointsT)
-            verticesS.Add(new Vector3(vt.x, DEFAULT_TOP_Y, vt.y));
-
-        int countB = pointsB.Count;
-        int indexB = 0;
-        int indexT = countB;
-        int sumQuads = verticesS.Count / 2;
-        for (int i = 0; i < sumQuads; i++)
+        for (int i = 0; i < origCount; i++)
         {
-            if (i == (sumQuads - 1))
-            {
-                // Last quad.
-                indicesS.Add(indexB);
-                indicesS.Add(0);
-                indicesS.Add(indexT);
-
-                indicesS.Add(0);
-                indicesS.Add(countB);
-                indicesS.Add(indexT);
-            }
-            else
-            {
-                // Normal quad.
-                indicesS.Add(indexB);
-                indicesS.Add(indexB + 1);
-                indicesS.Add(indexT);
-
-                indicesS.Add(indexB + 1);
-                indicesS.Add(indexT + 1);
-                indicesS.Add(indexT);
-
-                indexB++;
-                indexT++;
-            }
-        }
-        redrawMesh(surroundMesh, verticesS, indicesS);
-
-        // Combine bottom, top, and surround into a single mesh.
-        MeshFilter[] meshFilters = new MeshFilter[] { mfB, mfS, mfT };
-        CombineInstance[] combine = new CombineInstance[meshFilters.Length];
-        for (int i = 0; i < meshFilters.Length; i++)
-        {
-            combine[i].mesh = meshFilters[i].sharedMesh;
-            combine[i].transform = meshFilters[i].transform.localToWorldMatrix;
+            ScratchPoints2D.Add(originalPolygonVertices[i] - polygonCentroid);
         }
 
-        Mesh combinedMesh = new Mesh();
-        combinedMesh.CombineMeshes(combine);
+        // Triangulate once; reuse the exact same triangulation for both top and bottom caps.
+        Triangulation.triangulate(ScratchPoints2D, EmptyHoles, DEFAULT_TOP_Y,
+            out List<int> capIndices, out List<Vector3> topCapVerts);
 
-        // [CORRIGÉ] : Utilisation de sharedMesh au lieu de mesh
-        this.prismMeshFilter.sharedMesh = combinedMesh;
+        int capVertCount = topCapVerts.Count;
+        int capIdxCount = capIndices.Count;
+        int boundaryCount = ScratchPoints2D.Count;
 
-        // [CORRIGÉ] : Nettoyage propre compatible avec le mode Edition (évite les objets fantômes et les fuites)
-        SafeDestroy(bottomMesh);
-        SafeDestroy(topMesh);
-        SafeDestroy(surroundMesh);
-        SafeDestroy(goB);
-        SafeDestroy(goS);
-        SafeDestroy(goT);
+        int totalVerts = (capVertCount * 2) + (boundaryCount * 2);
+        int totalIndices = (capIdxCount * 2) + (boundaryCount * 6);
+
+        ScratchVertices.Clear();
+        ScratchIndices.Clear();
+        if (ScratchVertices.Capacity < totalVerts) ScratchVertices.Capacity = totalVerts;
+        if (ScratchIndices.Capacity < totalIndices) ScratchIndices.Capacity = totalIndices;
+
+        // 1) Bottom cap (same X/Z as top, Y = DEFAULT_BOTTOM_Y, reversed winding to face downward)
+        int bottomOffset = 0;
+        for (int i = 0; i < capVertCount; i++)
+        {
+            Vector3 v = topCapVerts[i];
+            ScratchVertices.Add(new Vector3(v.x, DEFAULT_BOTTOM_Y, v.z));
+        }
+        for (int i = 0; i < capIdxCount; i += 3)
+        {
+            ScratchIndices.Add(bottomOffset + capIndices[i]);
+            ScratchIndices.Add(bottomOffset + capIndices[i + 2]);
+            ScratchIndices.Add(bottomOffset + capIndices[i + 1]);
+        }
+
+        // 2) Surround quads (side walls)
+        int surroundBottomOffset = ScratchVertices.Count;
+        for (int i = 0; i < boundaryCount; i++)
+        {
+            Vector2 p = ScratchPoints2D[i];
+            ScratchVertices.Add(new Vector3(p.x, DEFAULT_BOTTOM_Y, p.y));
+        }
+
+        int surroundTopOffset = ScratchVertices.Count;
+        for (int i = 0; i < boundaryCount; i++)
+        {
+            Vector2 p = ScratchPoints2D[i];
+            ScratchVertices.Add(new Vector3(p.x, DEFAULT_TOP_Y, p.y));
+        }
+
+        for (int i = 0; i < boundaryCount; i++)
+        {
+            int next = (i + 1) % boundaryCount;
+            int b0 = surroundBottomOffset + i;
+            int b1 = surroundBottomOffset + next;
+            int t0 = surroundTopOffset + i;
+            int t1 = surroundTopOffset + next;
+
+            ScratchIndices.Add(b0);
+            ScratchIndices.Add(b1);
+            ScratchIndices.Add(t0);
+
+            ScratchIndices.Add(b1);
+            ScratchIndices.Add(t1);
+            ScratchIndices.Add(t0);
+        }
+
+        // 3) Top cap
+        int topOffset = ScratchVertices.Count;
+        for (int i = 0; i < capVertCount; i++)
+        {
+            ScratchVertices.Add(topCapVerts[i]);
+        }
+        for (int i = 0; i < capIdxCount; i++)
+        {
+            ScratchIndices.Add(topOffset + capIndices[i]);
+        }
+
+        // Reuse existing Mesh instance on updates to avoid VRAM leaks
+        if (prismMesh == null)
+        {
+            prismMesh = new Mesh();
+            prismMesh.name = string.IsNullOrEmpty(prismName) ? "PolyExtruderMesh" : prismName + "_Mesh";
+        }
+        else
+        {
+            prismMesh.Clear();
+        }
+
+        if (ScratchVertices.Count > 65535)
+        {
+            prismMesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+        }
+
+        prismMesh.SetVertices(ScratchVertices);
+        prismMesh.SetTriangles(ScratchIndices, 0);
+        prismMesh.RecalculateNormals();
+        prismMesh.RecalculateBounds();
+
+        if (this.prismMeshFilter == null)
+            this.prismMeshFilter = this.GetComponent<MeshFilter>() ?? this.gameObject.AddComponent<MeshFilter>();
+
+        this.prismMeshFilter.sharedMesh = prismMesh;
     }
 
-    /// <summary>
-    /// Helper to destroy objects correctly whether in Play Mode or Edit Mode.
-    /// </summary>
     private void SafeDestroy(Object obj)
     {
         if (obj == null) return;
-        
+
         if (Application.isPlaying)
         {
             Destroy(obj);

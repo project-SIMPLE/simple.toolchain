@@ -21,59 +21,44 @@ public class UnityGeometry
 
    private void addObject(GameObject obj, CoordinateConverter converter)
     {
-        MeshFilter mf = null;
+        if (obj == null) return;
+
         float yV = obj.transform.localScale.y;
         Vector3 v = obj.transform.localScale;
         v.y = 0.0f;
         obj.transform.localScale = v;
-        Mesh mesh = obj.GetComponent<Mesh>();
-       
-         if (mesh == null)
-         {
-             mf = obj.GetComponent<MeshFilter>();
-             if (mf != null)
-             {
-                 mesh = mf.sharedMesh;
-             }
 
-         }
-        
+        MeshFilter mf = obj.GetComponent<MeshFilter>();
+        Mesh mesh = mf != null ? mf.sharedMesh : null;
+
         if (mesh != null)
         {
-            
+            Vector3[] vertices = mesh.vertices;
+            int meshHeight = (int)mesh.bounds.size.y;
+            Transform mfTransform = mf.transform;
 
-           
             for (int index = 0; index < mesh.subMeshCount; index++)
             {
-                for (int i = 0; i < mesh.GetTriangles(index).Length; i++)
+                int[] triangles = mesh.GetTriangles(index);
+                for (int i = 0; i < triangles.Length; i++)
                 {
-                    Debug.Log("Triangles: " + i);
                     names.Add(obj.name);
-                    heights.Add((int)mesh.bounds.size.y);
+                    heights.Add(meshHeight);
 
-                    Vector3 wv = mesh.vertices[mesh.GetTriangles(index)[i]];
-                    if (mf != null)
-                        wv = mf.transform.TransformPoint(wv);
-
-
-                    UnityPoint pt = new UnityPoint(wv, converter);
-                    points.Add(pt);
-
+                    Vector3 wv = mfTransform.TransformPoint(vertices[triangles[i]]);
+                    points.Add(new UnityPoint(wv, converter));
                 }
             }
-            
-          
+
             points.Add(new UnityPoint());
         }
+
         v.y = yV;
         obj.transform.localScale = v;
         for (int i = 0; i < obj.transform.childCount; i++)
         {
             addObject(obj.transform.GetChild(i).gameObject, converter);
-            
         }
-       
-
     }
 
 

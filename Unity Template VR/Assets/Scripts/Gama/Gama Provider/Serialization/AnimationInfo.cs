@@ -34,7 +34,7 @@ public class ParameterVal
         if ("int".Equals(type))
             return intVal;
         else if ("float".Equals(type))
-            return intVal;
+            return floatVal;
         return boolVal;
     }
         

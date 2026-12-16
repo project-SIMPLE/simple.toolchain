@@ -25,8 +25,11 @@ public class SimulationMultiPlayerExample : SimulationManager
      {
 
         if (message != null) {
-            Color c = new Color32(BitConverter.GetBytes(message.color[0])[0], BitConverter.GetBytes(message.color[1])[0],
-                    BitConverter.GetBytes(message.color[2])[0], BitConverter.GetBytes(message.color[3])[0]);
+            Color c = new Color32(
+                (byte)Mathf.Clamp(message.color[0], 0, 255),
+                (byte)Mathf.Clamp(message.color[1], 0, 255),
+                (byte)Mathf.Clamp(message.color[2], 0, 255),
+                (byte)Mathf.Clamp(message.color[3], 0, 255));
 
             if (SelecableObjects == null)
             {

@@ -1,8 +1,6 @@
-﻿
-using UnityEngine;
+﻿using System.Threading;
 using UnityEditor;
-using UnityEditorInternal;
-using System.Diagnostics;
+using UnityEngine;
 
 public class GAMAGeometryExportUI : EditorWindow
 {
@@ -13,69 +11,107 @@ public class GAMAGeometryExportUI : EditorWindow
     public float GamaCRSOffsetX = 0.0f;
     public float GamaCRSOffsetY = 0.0f;
 
-    private GAMAGeometryExport exporter;
-   
-    private const string _helpText = "Cannot find GameObjects to export!";
-    private static Rect _helpRect = new Rect(0f, 0f, 600f, 300f);
-    private static Vector2 _windowsMinSize = Vector2.one * 600f;
-    private static Rect _listRect = new Rect(Vector2.zero, _windowsMinSize);
-    GameObject toExport;
-    
+    private GameObject toExport;
+    private bool isRunning = false;
+    private string statusMessage = string.Empty;
+    private CancellationTokenSource cts;
 
-     
-   
+    private void OnDisable()
+    {
+        CancelCurrentOperation();
+    }
+
     private void OnGUI()
     {
-       
-        toExport = (GameObject)EditorGUILayout.ObjectField("Game Objects to export", toExport, typeof(GameObject), true);
-        
-        GUILayout.Space(10);
-        ip = EditorGUILayout.TextField("IP: ", ip);
-        GUILayout.Space(10);
-        port = EditorGUILayout.TextField("Port: ", port);
-        GUILayout.Space(10);
-        GamaCRSCoefX = float.Parse(EditorGUILayout.TextField("X-scaling: ", GamaCRSCoefX + ""));
-        GUILayout.Space(10);
-        GamaCRSCoefY = float.Parse(EditorGUILayout.TextField("Z-scaling: ", GamaCRSCoefY + ""));
-        GUILayout.Space(10);
-        GamaCRSOffsetX = float.Parse(EditorGUILayout.TextField("X-Offset: ", GamaCRSOffsetX + ""));
-        GUILayout.Space(10);
-        GamaCRSOffsetY = float.Parse(EditorGUILayout.TextField("Z-Offset: ", GamaCRSOffsetY + ""));
-
-        GUILayout.Space(30);
-
-        EditorGUILayout.BeginHorizontal();
         GUILayout.Space(10);
 
- 
-        if (GUILayout. Button( "Export geometries" ))
+        using (new EditorGUI.DisabledScope(isRunning))
         {
-            UnityEngine.Debug.Log("Button press");
-
-            EditorUtility.DisplayDialog("Exporting of Geometries",
-                  "Waiting for exporting geometries to GAMA", "Ok");
-
-           
-            GameObject connectionObject = new GameObject("GamaConnection");
-            GAMAGeometryExport exporter = connectionObject.AddComponent<GAMAGeometryExport>();
-        
-            UnityEngine.Debug.Log("GAMAGeometryExport: " + toExport);
-            exporter.ManageGeometries(toExport, ip, port, GamaCRSCoefX, GamaCRSCoefY, GamaCRSOffsetX, GamaCRSOffsetY);
-
-            Close();
+            toExport = (GameObject)EditorGUILayout.ObjectField("GameObject to export", toExport, typeof(GameObject), true);
+            GUILayout.Space(6);
+            ip = EditorGUILayout.TextField("IP:", ip);
+            GUILayout.Space(6);
+            port = EditorGUILayout.TextField("Port:", port);
+            GUILayout.Space(6);
+            GamaCRSCoefX = EditorGUILayout.FloatField("X-scaling:", GamaCRSCoefX);
+            GUILayout.Space(6);
+            GamaCRSCoefY = EditorGUILayout.FloatField("Z-scaling:", GamaCRSCoefY);
+            GUILayout.Space(6);
+            GamaCRSOffsetX = EditorGUILayout.FloatField("X-Offset:", GamaCRSOffsetX);
+            GUILayout.Space(6);
+            GamaCRSOffsetY = EditorGUILayout.FloatField("Z-Offset:", GamaCRSOffsetY);
         }
-        GUILayout.Space(30f);
-        if (GUILayout. Button("Cancel" )) {
-            Close();
+
+        if (!string.IsNullOrEmpty(statusMessage))
+        {
+            GUILayout.Space(12);
+            EditorGUILayout.HelpBox(statusMessage, isRunning ? MessageType.Info : MessageType.None);
         }
-        GUILayout. Space(30f) ;
-        EditorGUILayout. EndHorizontal();
+
+        GUILayout.Space(24);
+        EditorGUILayout.BeginHorizontal();
+        if (!isRunning)
+        {
+            using (new EditorGUI.DisabledScope(toExport == null))
+            {
+                if (GUILayout.Button("Export geometries"))
+                {
+                    StartExportAsync();
+                }
+            }
+            if (GUILayout.Button("Close"))
+            {
+                Close();
+            }
+        }
+        else
+        {
+            if (GUILayout.Button("Cancel"))
+            {
+                CancelCurrentOperation();
+            }
+        }
+        EditorGUILayout.EndHorizontal();
     }
 
-    private void OnInspectorUpdate()
+    private async void StartExportAsync()
     {
+        isRunning = true;
+        cts = new CancellationTokenSource();
+        statusMessage = "Starting export...";
         Repaint();
+
+        try
+        {
+            var exporter = new GAMAGeometryExport();
+            bool success = await exporter.ExportGeometriesAsync(
+                toExport, ip, port, GamaCRSCoefX, GamaCRSCoefY, GamaCRSOffsetX, GamaCRSOffsetY,
+                cts.Token,
+                msg =>
+                {
+                    statusMessage = msg;
+                    Repaint();
+                });
+
+            if (success)
+            {
+                Close();
+            }
+        }
+        finally
+        {
+            isRunning = false;
+            cts?.Dispose();
+            cts = null;
+            Repaint();
+        }
     }
 
-    
+    private void CancelCurrentOperation()
+    {
+        if (cts != null && !cts.IsCancellationRequested)
+        {
+            cts.Cancel();
+        }
+    }
 }

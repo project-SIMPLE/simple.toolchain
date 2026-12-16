@@ -1,147 +1,233 @@
 using System;
+using System.Net;
+using System.Text;
+using System.Threading.Tasks;
+using NativeWebSocket;
 using UnityEngine;
 
-using System.Text;
-
-using NativeWebSocket;
 public abstract class WebSocketConnector : MonoBehaviour
 {
-
     protected string DefaultIP = "localhost";
     protected string DefaultPort = "8080";
 
+    protected string host;
+    protected string port;
 
-    protected string host ;
-     protected string port;
-
-   
     private WebSocket socket;
+    private bool isConnecting = false;
+    private bool isDisposing = false;
 
-
-
-    protected int HeartbeatInMs = 5000; //only for middleware mode
+    protected int HeartbeatInMs = 5000; // only for middleware mode
     protected bool DesktopMode = false;
+
+    [Tooltip("When enabled, always connects to localhost:8080 instead of the IP/Port configured in PlayerPrefs (Startup/IP Menu). Disable for standalone Meta Quest builds.")]
     public bool fixedProperties = true;
-   protected bool UseMiddlewareDM = true;
+
+    protected bool UseMiddlewareDM = true;
 
     protected int numErrorsBeforeDeconnection = 10;
     protected int numErrors = 0;
 
-    async void Start()
+    protected virtual void Start()
     {
-        // port = PlayerPrefs.GetString("PORT"); 
+        ResolveEndpoint();
+        ConnectOnStart();
+    }
+
+    protected void ResolveEndpoint()
+    {
         host = PlayerPrefs.GetString("IP");
-        port = DefaultPort;
+        port = PlayerPrefs.GetString("PORT");
 
         if (DesktopMode)
         {
             host = "localhost";
             port = "8080";
-            
-        } else if (fixedProperties)
+        }
+        else if (fixedProperties)
         {
             host = DefaultIP;
             port = DefaultPort;
-            
-        } else
+        }
+        else
         {
-            if ((host == null || host == "") && host.Length == 0)
+            if (string.IsNullOrWhiteSpace(host))
             {
                 host = DefaultIP;
             }
+            if (string.IsNullOrWhiteSpace(port))
+            {
+                port = DefaultPort;
+            }
         }
-        Debug.Log("WebSocketConnector host: " + host + " PORT: " + port );
 
-        socket = new WebSocket("ws://" + host + ":" + port + "/");
+        Debug.Log("WebSocketConnector host: " + host + " PORT: " + port);
+    }
 
-        // Enable the Per-message Compression extension.
-        // Saved some bandwidth
-        // Doesn't work on our specific installation : https://github.com/sta/websocket-sharp/issues/580
-        /*  socket.Compression = CompressionMethod.None;//Deflate;
+    protected virtual void ConnectOnStart()
+    {
+        _ = ConnectSocketAsync();
+    }
 
-          socket.OnOpen += HandleConnectionOpen;
-          socket.OnMessage += HandleReceivedMessage;
-          socket.OnClose += HandleConnectionClosed;*/
-        socket.OnOpen += () =>
+    protected WebSocket CreateAndBindSocket()
+    {
+        if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(port))
         {
+            ResolveEndpoint();
+        }
+
+        WebSocket newSocket = new WebSocket("ws://" + host + ":" + port + "/");
+
+        newSocket.OnOpen += () =>
+        {
+            if (socket != newSocket || isDisposing) return;
+            numErrors = 0;
             Debug.Log("WS connected!");
             HandleConnectionOpen();
         };
 
-        // Add OnMessage event listener
-        socket.OnMessage += (byte[] msg) =>
+        newSocket.OnMessage += (byte[] msg) =>
         {
+            if (socket != newSocket || isDisposing) return;
             string mes = Encoding.UTF8.GetString(msg);
-            // Debug.Log("WS received message: " + mes);
             ManageMessage(mes);
         };
 
-        // Add OnError event listener
-        socket.OnError += (string errMsg) =>
+        newSocket.OnError += (string errMsg) =>
         {
-            Debug.Log("WS error: " + errMsg);
+            if (socket != newSocket || isDisposing) return;
+            Debug.LogWarning("WS error: " + errMsg);
         };
 
-        // Add OnClose event listener
-        socket.OnClose += (WebSocketCloseCode code) =>
+        newSocket.OnClose += (WebSocketCloseCode code) =>
         {
-            HandleConnectionClosed();
+            if (socket != newSocket || isDisposing) return;
             Debug.Log("WS closed with code: " + code.ToString());
+            HandleConnectionClosed();
         };
 
-        // Connect to the server 
-        await socket.Connect();
+        socket = newSocket;
+        return newSocket;
+    }
 
+    protected async Task ConnectSocketAsync()
+    {
+        if (isConnecting || isDisposing) return;
+
+        isConnecting = true;
+        try
+        {
+            if (socket != null)
+            {
+                await CloseSocketInternalAsync(socket);
+            }
+
+            WebSocket targetSocket = CreateAndBindSocket();
+            await targetSocket.Connect();
+        }
+        catch (Exception ex)
+        {
+            if (!isDisposing)
+            {
+                Debug.LogWarning("WebSocketConnector: Connection failed - " + ex.Message);
+                HandleConnectionClosed();
+            }
+        }
+        finally
+        {
+            isConnecting = false;
+        }
+    }
+
+    protected async Task CloseSocketAsync()
+    {
+        WebSocket current = socket;
+        socket = null;
+        await CloseSocketInternalAsync(current);
+    }
+
+    private async Task CloseSocketInternalAsync(WebSocket target)
+    {
+        if (target == null) return;
+
+        try
+        {
+            if (target.State == WebSocketState.Open || target.State == WebSocketState.Connecting)
+            {
+                await target.Close();
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("WebSocketConnector: Error closing socket - " + ex.Message);
+        }
     }
 
     protected virtual void HandleConnectionClosed()
     {
-
     }
+
     protected virtual void ManageMessage(string message)
     {
-
     }
 
     protected virtual void HandleConnectionOpen()
     {
-
     }
 
     private async void OnApplicationQuit()
     {
-        await socket.Close();
+        isDisposing = true;
+        await CloseSocketAsync();
     }
 
-    async void OnDestroy() {
-        await socket.Close();
+    private async void OnDestroy()
+    {
+        isDisposing = true;
+        await CloseSocketAsync();
     }
-
-    // ############################## HANDLERS ##############################
-
-    // #######################################################################
 
     void Update()
     {
-    #if !UNITY_WEBGL || UNITY_EDITOR
-            socket.DispatchMessageQueue();
-    #endif
+#if !UNITY_WEBGL || UNITY_EDITOR
+        socket?.DispatchMessageQueue();
+#endif
     }
 
-
-    async protected void SendMessageToServer(string message)
+    protected async void SendMessageToServer(string message)
     {
-        //        Debug.Log("SEND MESSAGE: " + message);
-        await socket.SendText(message);
+        if (isDisposing || socket == null || socket.State != WebSocketState.Open)
+        {
+            return;
+        }
+
+        try
+        {
+            await socket.SendText(message);
+            numErrors = 0;
+        }
+        catch (Exception ex)
+        {
+            numErrors++;
+            Debug.LogWarning("WebSocketConnector: Failed to send message - " + ex.Message);
+            if (numErrors > numErrorsBeforeDeconnection)
+            {
+                numErrors = 0;
+                await CloseSocketAsync();
+                HandleConnectionClosed();
+            }
+        }
     }
 
-    protected WebSocket GetSocket() {
+    protected WebSocket GetSocket()
+    {
         return socket;
     }
 
-    private bool ValidIp(string ip) {
-        if (ip == null || ip.Length == 0) return false;
-        string[] ipb = ip.Split(".");
-        return (ipb.Length != 4);
+    protected bool ValidIp(string ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip)) return false;
+        if (ip.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        return IPAddress.TryParse(ip, out _);
     }
 }

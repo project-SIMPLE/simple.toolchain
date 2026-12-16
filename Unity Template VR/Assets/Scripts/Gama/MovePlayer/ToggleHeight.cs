@@ -22,32 +22,74 @@ public class ToggleHeight : MonoBehaviour
 
     // ############################################################
 
-    void OnEnable() {
-        toggleHeightAction.action.performed += HandleToggleHeight;
+    void OnEnable()
+    {
+        if (toggleHeightAction != null && toggleHeightAction.action != null)
+            toggleHeightAction.action.performed += HandleToggleHeight;
     }
 
-    void OnDisable() {
-        toggleHeightAction.action.performed -= HandleToggleHeight;
+    void OnDisable()
+    {
+        if (toggleHeightAction != null && toggleHeightAction.action != null)
+            toggleHeightAction.action.performed -= HandleToggleHeight;
     }
 
     // ############################################################
 
-    private void HandleToggleHeight(InputAction.CallbackContext obj) {
-        if (SimulationManager.Instance.IsGameState(GameState.GAME)) toggleHeight();
+    private void HandleToggleHeight(InputAction.CallbackContext obj)
+    {
+        if (SimulationManager.Instance != null && SimulationManager.Instance.IsGameState(GameState.GAME))
+            toggleHeight();
     }
 
     // ############################################################
 
-    private void toggleHeight() {
-        if (highPosition) {
-            Vector3 controllerPos = controllerTransform.position;
-            Vector3 controllerDir = controllerTransform.forward;
-            Vector3 planePos = new Vector3(0, 0, 0);
-            Vector3 planeNormal = new Vector3(0, 1, 0);
-            float t = Vector3.Dot(planeNormal, (planePos - controllerPos)) / Vector3.Dot(planeNormal, controllerDir);
-            Vector3 intersectionPoint = controllerPos + t * controllerDir;
-            transform.position = new Vector3(Math.Clamp(intersectionPoint.x, minX, maxX), minHeight, Math.Clamp(intersectionPoint.z, minY, maxY));
-        } else {
+    private void toggleHeight()
+    {
+        if (highPosition)
+        {
+            if (controllerTransform == null)
+            {
+                transform.position = new Vector3(transform.position.x, minHeight, transform.position.z);
+            }
+            else
+            {
+                Vector3 controllerPos = controllerTransform.position;
+                Vector3 controllerDir = controllerTransform.forward;
+                Vector3 planePos = Vector3.zero;
+                Vector3 planeNormal = Vector3.up;
+                float denom = Vector3.Dot(planeNormal, controllerDir);
+
+                if (Mathf.Abs(denom) > 1e-5f)
+                {
+                    float t = Vector3.Dot(planeNormal, planePos - controllerPos) / denom;
+                    if (t > 0f)
+                    {
+                        Vector3 intersectionPoint = controllerPos + t * controllerDir;
+                        transform.position = new Vector3(
+                            Math.Clamp(intersectionPoint.x, minX, maxX),
+                            minHeight,
+                            Math.Clamp(intersectionPoint.z, minY, maxY));
+                    }
+                    else
+                    {
+                        transform.position = new Vector3(
+                            Math.Clamp(transform.position.x, minX, maxX),
+                            minHeight,
+                            Math.Clamp(transform.position.z, minY, maxY));
+                    }
+                }
+                else
+                {
+                    transform.position = new Vector3(
+                        Math.Clamp(transform.position.x, minX, maxX),
+                        minHeight,
+                        Math.Clamp(transform.position.z, minY, maxY));
+                }
+            }
+        }
+        else
+        {
             transform.position = new Vector3(transform.position.x, maxHeight, transform.position.z);
         }
         highPosition = !highPosition;
