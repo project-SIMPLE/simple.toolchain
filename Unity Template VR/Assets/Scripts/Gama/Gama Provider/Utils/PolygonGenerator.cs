@@ -49,8 +49,10 @@ public class PolygonGenerator
     /// </summary>
     public GameObject GeneratePolygons(bool editMode, string name, Vector2[] meshDataPoints, PropertiesGAMA prop, int precision)
     {
-        Color32 col = Color.black;
-        if (prop.visible)
+        // GAMA sends red/green/blue = -1 when a custom material is provided without an explicit color override.
+        bool hasExplicitColor = prop.red >= 0 && prop.green >= 0 && prop.blue >= 0;
+        Color32 col = Color.white;
+        if (prop.visible && hasExplicitColor)
         {
             col = new Color32(
                 (byte)Mathf.Clamp(prop.red, 0, 255),
@@ -69,8 +71,11 @@ public class PolygonGenerator
             }
         }
 
+        // Only override material color if an explicit color was provided or no custom material was loaded.
+        bool applyColor = prop.visible && (hasExplicitColor || mat == null);
+
         float extrHeight = (float)prop.height / precision;
-        GameObject obj = GeneratePolygon(name, meshDataPoints, extrHeight, col, mat);
+        GameObject obj = GeneratePolygon(name, meshDataPoints, extrHeight, col, mat, applyColor);
 
         if (!prop.visible)
         {
@@ -87,7 +92,7 @@ public class PolygonGenerator
         return obj;
     }
 
-    private GameObject GeneratePolygon(string name, Vector2[] meshDataPoints, float extrusionHeight, Color32 color, Material mat)
+    private GameObject GeneratePolygon(string name, Vector2[] meshDataPoints, float extrusionHeight, Color32 color, Material mat, bool applyColor = true)
     {
         GameObject polyExtruderGO = new GameObject(name);
 
@@ -104,7 +109,8 @@ public class PolygonGenerator
             extrusionHeight,
             meshDataPoints,
             color,
-            mat
+            mat,
+            applyColor
         );
 
         // Keep legacy mesh fields populated for callers that inspect them after GeneratePolygons.

@@ -129,7 +129,7 @@ public class PolyExtruderLight : MonoBehaviour
     /// <summary>
     /// Create a prism based on the input parameters, building directly into a single mesh.
     /// </summary>
-    public void createPrism(string prismName, float height, Vector2[] vertices, Color32 color, Material mat = null)
+    public void createPrism(string prismName, float height, Vector2[] vertices, Color32 color, Material mat = null, bool applyColor = true)
     {
         this.prismName = prismName;
         this.extrusionHeightY = height;
@@ -155,7 +155,7 @@ public class PolyExtruderLight : MonoBehaviour
         // Calculate area and centroid
         if (calculateAreaAndCentroid(this.originalPolygonVertices))
         {
-            initPrism();
+            initPrism(applyColor);
         }
         else
         {
@@ -244,12 +244,15 @@ public class PolyExtruderLight : MonoBehaviour
         return valid;
     }
 
-    private void initPrism()
+    private void initPrism(bool applyColor = true)
     {
         BuildCombinedMesh();
         applyFinalMaterial();
         updateHeight(this.extrusionHeightY);
-        updateColor(this.prismColor);
+        if (applyColor)
+        {
+            updateColor(this.prismColor);
+        }
         setAnchorPosToCentroid();
     }
 
