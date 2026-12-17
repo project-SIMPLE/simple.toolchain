@@ -1,16 +1,14 @@
 using System;
 using System.Collections.Generic;
-using UnityEngine;
-using WebSocketSharp;
-using Newtonsoft.Json.Linq;
-using Newtonsoft.Json;
 using System.Linq;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using UnityEngine;
 
 public class ConnectionManager : WebSocketConnector
 {
-     
     private ConnectionState currentState;
-    private bool connectionRequested; 
+    private bool connectionRequested;
 
     // called when the connection state is manually changed
     public event Action<ConnectionState> OnConnectionStateChanged;
@@ -26,33 +24,50 @@ public class ConnectionManager : WebSocketConnector
 
     public static ConnectionManager Instance = null;
 
-    //use to seperate messages in the case where the middleware is not used
-    protected String MessageSeparator  = "|||";
+    // use to separate messages in the case where the middleware is not used
+    protected String MessageSeparator = "|||";
 
-private String AgentToSendInfo = "simulation[0].unity_linker[0]";
-     
-    
+    private String AgentToSendInfo = "simulation[0].unity_linker[0]";
+
+    // Reusable outbound payload dictionaries (main thread only) to reduce per-tick GC
+    private readonly Dictionary<string, string> reusableAskPayload = new Dictionary<string, string>(4)
+    {
+        { "type", "ask" },
+        { "action", string.Empty },
+        { "args", string.Empty },
+        { "agent", "simulation[0].unity_linker[0]" }
+    };
+
+    private readonly Dictionary<string, string> reusableExpressionPayload = new Dictionary<string, string>(2)
+    {
+        { "type", "expression" },
+        { "expr", string.Empty }
+    };
+
     // ############################################# UNITY FUNCTIONS #############################################
-    void Awake() {
+    void Awake()
+    {
         Debug.Log("ConnectionManager Awake host: " + PlayerPrefs.GetString("IP") + " PORT: " + PlayerPrefs.GetString("PORT"));
 
         Instance = this;
-
-        Debug.Log("START");
         UpdateConnectionState(ConnectionState.DISCONNECTED);
     }
 
-   
+    protected override void ConnectOnStart()
+    {
+        TryConnectionToServer();
+    }
 
     public string GetMessageSeparator()
     {
-        return MessageSeparator; 
+        return MessageSeparator;
     }
 
     // ############################################# CONNECTION HANDLER #############################################
-    public void UpdateConnectionState(ConnectionState newState) {
-        
-        switch (newState) {
+    public void UpdateConnectionState(ConnectionState newState)
+    {
+        switch (newState)
+        {
             case ConnectionState.PENDING:
                 Debug.Log("ConnectionManager: UpdateConnectionState -> PENDING");
                 break;
@@ -64,224 +79,385 @@ private String AgentToSendInfo = "simulation[0].unity_linker[0]";
                 break;
             case ConnectionState.DISCONNECTED:
                 Debug.Log("ConnectionManager: UpdateConnectionState -> DISCONNECTED");
-              //  TryConnectionToServer();
                 break;
             default:
                 break;
         }
 
         currentState = newState;
-        OnConnectionStateChanged?.Invoke(newState);        
+        OnConnectionStateChanged?.Invoke(newState);
     }
 
     // ############################################# HANDLERS #############################################
-
     protected override void HandleConnectionOpen()
     {
-        
-            var jsonId = new Dictionary<string, string> {
-                {"type", "connection"},
-                { "id", StaticInformation.getId() },
-                { "heartbeat", ""+ HeartbeatInMs}
-            }; 
-            string jsonStringId = JsonConvert.SerializeObject(jsonId);
-            SendMessageToServer(jsonStringId);
-            Debug.Log("ConnectionManager: Connection opened");
-        
-       
+        var jsonId = new Dictionary<string, string>
+        {
+            { "type", "connection" },
+            { "id", StaticInformation.getId() },
+            { "heartbeat", HeartbeatInMs.ToString() }
+        };
+        string jsonStringId = JsonConvert.SerializeObject(jsonId);
+        SendMessageToServer(jsonStringId);
+        Debug.Log("ConnectionManager: Connection opened");
     }
 
     protected override void ManageMessage(string message)
     {
+        if (string.IsNullOrEmpty(message)) return;
 
-            
-            JObject jsonObj = JObject.Parse(message);
-            string type = (string)jsonObj["type"];
-           
-        
-            switch (type)
+        // Fast zero-DOM path for high-frequency "json_output" and "ping" messages.
+        // Avoids parsing huge WorldJSONInfo payloads with JObject only to re-serialize for JsonUtility.
+        if (TryInspectEnvelope(message, out string fastType, out string fastFirstKey, out string fastContentsSlice))
+        {
+            if (fastType == "ping")
+            {
+                SendMessageToServer("{\"type\":\"pong\"}");
+                return;
+            }
+
+            if (fastType == "json_output")
+            {
+                if (fastContentsSlice != null)
                 {
-                    case "ping":
-                        var jsonId = new Dictionary<string, string> {{"type", "pong"}};
-                        string jsonStringId = JsonConvert.SerializeObject(jsonId);
-                        SendMessageToServer(jsonStringId);
-                        break;
-                    case "json_state":
-                        OnConnectionStateReceived?.Invoke(jsonObj);
-                        bool authenticated = (bool)jsonObj["in_game"];
-                        bool connected = (bool)jsonObj["connected"];
-
-                        if (authenticated && connected)
-                        {
-                            if (!IsConnectionState(ConnectionState.AUTHENTICATED))
-                            {
-                                Debug.Log("ConnectionManager: Player successfully authenticated");
-                                UpdateConnectionState(ConnectionState.AUTHENTICATED);
-                            }
-
-                        }
-                        else if (connected && !authenticated)
-                        {
-                            if (!IsConnectionState(ConnectionState.CONNECTED))
-                            {
-                                connectionRequested = false;
-                                Debug.Log("ConnectionManager: Successfully connected, waiting for authentication...");
-                                UpdateConnectionState(ConnectionState.CONNECTED);
-                                OnConnectionAttempted?.Invoke(true);
-                            }
-                            else
-                            {
-                                Debug.LogWarning("ConnectionManager: Already connected, waiting for authentication...");
-                            }
-
-                        }  
-                        break;  
-
-                    case "json_output":
-                        JObject content = (JObject)jsonObj["contents"];
-                        String firstKey = content.Properties().Select(pp => pp.Name).FirstOrDefault();
-                        OnServerMessageReceived?.Invoke(firstKey, content.ToString());
-                        break;
-
-                    default:
-                        break;
+                    OnServerMessageReceived?.Invoke(fastFirstKey, fastContentsSlice);
                 }
-            
-            
-        
+                return;
+            }
+        }
+
+        // Fallback / infrequent small control messages ("json_state", etc.)
+        JObject jsonObj;
+        try
+        {
+            jsonObj = JObject.Parse(message);
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("ConnectionManager: Failed to parse incoming JSON - " + ex.Message);
+            return;
+        }
+
+        string type = jsonObj.Value<string>("type");
+        if (string.IsNullOrEmpty(type)) return;
+
+        switch (type)
+        {
+            case "ping":
+                SendMessageToServer("{\"type\":\"pong\"}");
+                break;
+
+            case "json_state":
+                OnConnectionStateReceived?.Invoke(jsonObj);
+                bool authenticated = jsonObj.Value<bool>("in_game");
+                bool connected = jsonObj.Value<bool>("connected");
+
+                if (authenticated && connected)
+                {
+                    if (!IsConnectionState(ConnectionState.AUTHENTICATED))
+                    {
+                        connectionRequested = false;
+                        Debug.Log("ConnectionManager: Player successfully authenticated");
+                        UpdateConnectionState(ConnectionState.AUTHENTICATED);
+                    }
+                }
+                else if (connected && !authenticated)
+                {
+                    if (!IsConnectionState(ConnectionState.CONNECTED))
+                    {
+                        connectionRequested = false;
+                        Debug.Log("ConnectionManager: Successfully connected, waiting for authentication...");
+                        UpdateConnectionState(ConnectionState.CONNECTED);
+                        OnConnectionAttempted?.Invoke(true);
+                    }
+                    else
+                    {
+                        Debug.LogWarning("ConnectionManager: Already connected, waiting for authentication...");
+                    }
+                }
+                break;
+
+            case "json_output":
+                JObject content = jsonObj["contents"] as JObject;
+                if (content != null)
+                {
+                    String firstKey = content.Properties().Select(pp => pp.Name).FirstOrDefault();
+                    OnServerMessageReceived?.Invoke(firstKey, content.ToString(Formatting.None));
+                }
+                break;
+
+            default:
+                break;
+        }
     }
 
-    protected override void HandleConnectionClosed() {
-        // checks if the connection was closed just after a connection request
+    /// <summary>
+    /// Scans top-level JSON object fields in a single pass to extract "type" and, for "json_output",
+    /// the raw "contents" object substring and its first property name without allocating a JObject tree.
+    /// </summary>
+    private static bool TryInspectEnvelope(string json, out string typeValue, out string firstContentKey, out string contentsSlice)
+    {
+        typeValue = null;
+        firstContentKey = null;
+        contentsSlice = null;
+
+        int len = json.Length;
+        int i = SkipWhitespace(json, 0, len);
+        if (i >= len || json[i] != '{') return false;
+        i++;
+
+        while (i < len)
+        {
+            i = SkipWhitespace(json, i, len);
+            if (i >= len) return false;
+            if (json[i] == '}') break;
+
+            if (json[i] == ',')
+            {
+                i++;
+                continue;
+            }
+
+            if (json[i] != '"') return false;
+            if (!TryReadSimpleJsonString(json, ref i, out string key)) return false;
+
+            i = SkipWhitespace(json, i, len);
+            if (i >= len || json[i] != ':') return false;
+            i++;
+            i = SkipWhitespace(json, i, len);
+            if (i >= len) return false;
+
+            if (key == "type" && json[i] == '"')
+            {
+                if (!TryReadSimpleJsonString(json, ref i, out typeValue)) return false;
+                if (typeValue == "ping") return true;
+                if (typeValue != "json_output") return false;
+            }
+            else if (key == "contents" && json[i] == '{')
+            {
+                int objStart = i;
+                if (!TrySkipJsonComposite(json, ref i)) return false;
+                contentsSlice = json.Substring(objStart, i - objStart);
+
+                // Read first key inside contents object (if any)
+                int innerIdx = SkipWhitespace(json, objStart + 1, i - 1);
+                if (innerIdx < i - 1 && json[innerIdx] == '"')
+                {
+                    TryReadSimpleJsonString(json, ref innerIdx, out firstContentKey);
+                }
+
+                if (typeValue == "json_output") return true;
+            }
+            else
+            {
+                if (!TrySkipJsonValue(json, ref i)) return false;
+            }
+        }
+
+        return typeValue == "ping" || (typeValue == "json_output" && contentsSlice != null);
+    }
+
+    private static int SkipWhitespace(string s, int index, int end)
+    {
+        while (index < end)
+        {
+            char c = s[index];
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+            index++;
+        }
+        return index;
+    }
+
+    private static bool TryReadSimpleJsonString(string s, ref int index, out string result)
+    {
+        result = null;
+        int len = s.Length;
+        if (index >= len || s[index] != '"') return false;
+
+        int start = ++index;
+        while (index < len)
+        {
+            char c = s[index];
+            if (c == '\\')
+            {
+                // Escaped string: fall back to full parser
+                return false;
+            }
+            if (c == '"')
+            {
+                result = s.Substring(start, index - start);
+                index++;
+                return true;
+            }
+            index++;
+        }
+        return false;
+    }
+
+    private static bool TrySkipJsonString(string s, ref int index)
+    {
+        int len = s.Length;
+        if (index >= len || s[index] != '"') return false;
+        index++;
+        while (index < len)
+        {
+            char c = s[index++];
+            if (c == '\\')
+            {
+                if (index >= len) return false;
+                index++;
+            }
+            else if (c == '"')
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TrySkipJsonComposite(string s, ref int index)
+    {
+        int len = s.Length;
+        if (index >= len) return false;
+        char open = s[index];
+        if (open != '{' && open != '[') return false;
+
+        int depth = 0;
+        while (index < len)
+        {
+            char c = s[index];
+            if (c == '"')
+            {
+                if (!TrySkipJsonString(s, ref index)) return false;
+                continue;
+            }
+            if (c == '{' || c == '[') depth++;
+            else if (c == '}' || c == ']')
+            {
+                depth--;
+                index++;
+                if (depth == 0) return true;
+                continue;
+            }
+            index++;
+        }
+        return false;
+    }
+
+    private static bool TrySkipJsonValue(string s, ref int index)
+    {
+        int len = s.Length;
+        if (index >= len) return false;
+        char c = s[index];
+        if (c == '"') return TrySkipJsonString(s, ref index);
+        if (c == '{' || c == '[') return TrySkipJsonComposite(s, ref index);
+
+        while (index < len)
+        {
+            c = s[index];
+            if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                return true;
+            index++;
+        }
+        return true;
+    }
+
+    protected override void HandleConnectionClosed()
+    {
         Debug.Log("ConnectionManager: HandleConnectionClosed");
-        if (connectionRequested) {
+        if (connectionRequested)
+        {
             connectionRequested = false;
             OnConnectionAttempted?.Invoke(false);
             Debug.Log("ConnectionManager: Failed to connect to server");
-        } 
-        UpdateConnectionState(ConnectionState.DISCONNECTED);
+        }
+        if (!IsConnectionState(ConnectionState.DISCONNECTED))
+        {
+            UpdateConnectionState(ConnectionState.DISCONNECTED);
+        }
     }
 
     // ############################################# UTILITY FUNCTIONS #############################################
-    public void TryConnectionToServer() {
-        if(IsConnectionState(ConnectionState.DISCONNECTED)) {
+    public void TryConnectionToServer()
+    {
+        if (IsConnectionState(ConnectionState.DISCONNECTED))
+        {
+            ResolveEndpoint();
             Debug.Log("ConnectionManager: Attempting to connect to middleware - ws://" + host + ":" + port + "/");
             connectionRequested = true;
             UpdateConnectionState(ConnectionState.PENDING);
 
-            GetSocket().Connect();
-             
-           
-        } else {
+            _ = ConnectSocketAsync();
+        }
+        else
+        {
             Debug.LogWarning("ConnectionManager: Already connected to middleware: " + this.currentState);
         }
-        
     }
-     
-    public void DisconnectFromServer() {
-        if(!IsConnectionState(ConnectionState.DISCONNECTED)) {
+
+    public void DisconnectFromServer()
+    {
+        if (!IsConnectionState(ConnectionState.DISCONNECTED))
+        {
             Debug.Log("ConnectionManager: Disconnecting from middleware...");
-            GetSocket().Close();
+            connectionRequested = false;
+            _ = CloseSocketAsync();
             UpdateConnectionState(ConnectionState.DISCONNECTED);
-        } else {
+        }
+        else
+        {
             Debug.LogWarning("ConnectionManager: Already disconnected from middleware");
         }
     }
 
-    public bool IsConnectionState(ConnectionState currentState) {
+    public bool IsConnectionState(ConnectionState currentState)
+    {
         return this.currentState == currentState;
     }
 
-    public void SendExecutableExpression(string expression) {
-        Dictionary<string, string> jsonExpression = null;
-        jsonExpression = new Dictionary<string, string> {
-            {"type", "expression"},
-            {"expr", expression}
-        };
-
-        string jsonStringExpression = JsonConvert.SerializeObject(jsonExpression);
-        SendMessageToServer(jsonStringExpression);
-
-        /*, new Action<bool>((success) => {
-            if (!success) {
-                numErrors++;
-                Debug.LogError("ConnectionManager: Failed to send executable expression");
-                if (numErrors > numErrorsBeforeDeconnection)
-                {
-                    GetSocket().Close();
-                   currentState = (ConnectionState.DISCONNECTED);
-                    numErrors = 0;
-                }
-            } else
-            {
-                numErrors = 0;
-            }
-        }));*/
-    }
-
-    public void SendExecutableAsk(string action, Dictionary<string,string> arguments)
+    public void SendExecutableExpression(string expression)
     {
-        string argsJSON = JsonConvert.SerializeObject(arguments);
-        Dictionary<string, string> jsonExpression = null;
-        jsonExpression = new Dictionary<string, string> {
-            {"type", "ask"},
-            {"action", action},
-            {"args", argsJSON},
-            {"agent", AgentToSendInfo }
-        };
-
-        string jsonStringExpression = JsonConvert.SerializeObject(jsonExpression);
-
+        reusableExpressionPayload["expr"] = expression;
+        string jsonStringExpression = JsonConvert.SerializeObject(reusableExpressionPayload);
         SendMessageToServer(jsonStringExpression);
-
-        /*, new Action<bool>((success) => {
-            if (!success)
-            {
-                numErrors++;
-                Debug.LogError("ConnectionManager: Failed to send executable ask");
-                if (numErrors > numErrorsBeforeDeconnection)
-                {
-                    GetSocket().Close();
-                    currentState = (ConnectionState.DISCONNECTED);
-                    numErrors = 0;
-                }
-            } else
-            {
-                numErrors = 0;
-            }
-    }));*/
     }
 
-    public void DisconnectProperly() {
-        Dictionary<string,string> jsonExpression = new Dictionary<string,string> {
-            {"type", "disconnect_properly"}
-        };
-        string jsonStringExpression = JsonConvert.SerializeObject(jsonExpression);
+    public void SendExecutableAsk(string action, Dictionary<string, string> arguments)
+    {
+        reusableAskPayload["action"] = action;
+        reusableAskPayload["args"] = arguments != null ? JsonConvert.SerializeObject(arguments) : "{}";
+        reusableAskPayload["agent"] = AgentToSendInfo;
+
+        string jsonStringExpression = JsonConvert.SerializeObject(reusableAskPayload);
         SendMessageToServer(jsonStringExpression);
+    }
+
+    public void DisconnectProperly()
+    {
+        SendMessageToServer("{\"type\":\"disconnect_properly\"}");
         DisconnectFromServer();
     }
 
-    public string GetConnectionId() {
+    public string GetConnectionId()
+    {
         return StaticInformation.getId();
     }
 
-
-
-    public void Reconnect()
+    public async void Reconnect()
     {
-        Debug.Log("Reconnect");
+        Debug.Log("ConnectionManager: Reconnecting...");
+        connectionRequested = false;
+        await CloseSocketAsync();
         currentState = ConnectionState.DISCONNECTED;
         TryConnectionToServer();
     }
-
-
 }
 
-
-public enum ConnectionState {
+public enum ConnectionState
+{
     DISCONNECTED,
     // waiting for connection to be established
-    PENDING, 
+    PENDING,
     // connection established, waiting for authentication
     CONNECTED,
     // connection established and authenticated

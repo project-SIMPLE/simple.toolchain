@@ -18,22 +18,29 @@ public class SimulationManagerMulti : SimulationManager
 
     protected override void ManageOtherInformation()
     {
-        string id =  ConnectionManager.Instance.GetConnectionId() ;
-         int index  = infoWorld.players.IndexOf(id);
-        ranking = infoWorld.ranking[index];
+        if (infoWorld == null || infoWorld.players == null || infoWorld.ranking == null) return;
+
+        string id = ConnectionManager.Instance.GetConnectionId();
+        int index = infoWorld.players.IndexOf(id);
+        if (index >= 0 && index < infoWorld.ranking.Count)
+        {
+            ranking = infoWorld.ranking[index];
+        }
         numTokens = infoWorld.numTokens;
         updateHUD();
-
-
     }
 
     protected void updateHUD()
     {
         if (infoPlayerHUD == null)
-            infoPlayerHUD = GameObject.FindGameObjectWithTag("HUD").GetComponentInChildren<TextMeshProUGUI>();
+        {
+            GameObject hudObj = GameObject.FindGameObjectWithTag("HUD");
+            if (hudObj != null)
+                infoPlayerHUD = hudObj.GetComponentInChildren<TextMeshProUGUI>();
+        }
 
         if (infoPlayerHUD != null)
-            infoPlayerHUD.SetText("Score: " + score + " - Ranking: " + ranking +  " - Token to Find: " + numTokens);
+            infoPlayerHUD.SetText("Score: " + score + " - Ranking: " + ranking + " - Token to Find: " + numTokens);
     }
 
     protected override void TriggerMainButton()

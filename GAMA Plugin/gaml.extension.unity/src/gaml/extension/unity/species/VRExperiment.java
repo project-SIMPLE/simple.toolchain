@@ -86,8 +86,8 @@ public class VRExperiment extends ExperimentAgent {
 	 * @return the unity linker
 	 */
 	@getter (VRExperiment.UNITY_LINKER)
-	public static String getUnityLinker(final IAgent agent) {
-		return (String) agent.getAttribute(UNITY_LINKER);
+	public static IAgent getUnityLinker(final IAgent agent) {
+		return (IAgent) agent.getAttribute(UNITY_LINKER);
 	}
 
 	/**
@@ -174,9 +174,12 @@ public class VRExperiment extends ExperimentAgent {
 		Object out = super._init_(scope);
 
 		ISpecies sp = Cast.asSpecies(scope, getUnityLinkerSpecies(getAgent()));
-		IAgent ul = sp.getPopulation(scope).createAgentAt(scope.getSimulation().getScope(), 0, GamaMapFactory.create(),
-				false, true);
-		setUnityLinker(ul);
+		if (sp != null) {
+			IAgent ul = sp.getPopulation(scope).createAgentAt(scope.getSimulation().getScope(), 0, GamaMapFactory.create(),
+					false, true);
+			setUnityLinker(ul);
+			setUnityLinker(getAgent(), ul);
+		}
 
 		return out;
 	}

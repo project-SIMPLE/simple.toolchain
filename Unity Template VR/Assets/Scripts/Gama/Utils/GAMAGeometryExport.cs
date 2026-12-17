@@ -1,162 +1,251 @@
 using System;
 using System.Collections.Generic;
-using UnityEngine;
-using WebSocketSharp;
-using Newtonsoft.Json.Linq;
-using Newtonsoft.Json;
+using System.IO;
 using System.Linq;
+using System.Net.WebSockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using UnityEngine;
 
-public class GAMAGeometryExport : ConnectionWithGama
+public class GAMAGeometryExport
 {
+    private const string AgentToSendInfo = "simulation[0].unity_linker[0]";
+    private const int DefaultTimeoutSeconds = 60;
 
-    protected ConnectionParameter parameters = null;
-    
-    // optional: define a scale between GAMA and Unity for the location given
+    protected ConnectionParameter parameters;
+
     public float GamaCRSCoefX = 1.0f;
     public float GamaCRSCoefY = 1.0f;
     public float GamaCRSOffsetX = 0.0f;
     public float GamaCRSOffsetY = 0.0f;
 
-    private bool continueProcess = true;
-    GameObject objectToSend;
-
-    Dictionary<string, string> argsToSend = null;
-
     public void ManageGeometries(GameObject objectToSend_, string ip_, string port_, float x, float y, float ox, float oy)
     {
-        objectToSend = objectToSend_;
-        if (objectToSend == null) return;
-        parameters = null;
+        _ = ExportGeometriesAsync(objectToSend_, ip_, port_, x, y, ox, oy, CancellationToken.None);
+    }
 
-        ip = ip_;
-        port = port_;
+    public async Task<bool> ExportGeometriesAsync(
+        GameObject objectToSend_,
+        string ip_,
+        string port_,
+        float x,
+        float y,
+        float ox,
+        float oy,
+        CancellationToken externalToken,
+        Action<string> onStatusChanged = null)
+    {
+        if (objectToSend_ == null)
+        {
+            Debug.LogWarning("GAMAGeometryExport: No GameObject selected to export.");
+            onStatusChanged?.Invoke("No GameObject selected to export.");
+            return false;
+        }
+
+        parameters = null;
         GamaCRSCoefX = x;
         GamaCRSCoefY = y;
         GamaCRSOffsetX = ox;
         GamaCRSOffsetY = oy;
 
-        UnityGeometry ug = new UnityGeometry(objectToSend, new CoordinateConverter(10000, x, y, ox, oy));
+        onStatusChanged?.Invoke("Serializing Unity geometries...");
+        UnityGeometry ug = new UnityGeometry(objectToSend_, new CoordinateConverter(10000, x, y, ox, oy));
+        string geomJson = ug.ToJSON();
 
-        string message = ug.ToJSON();
-      
-        argsToSend = new Dictionary<string, string> {
-                    {"geoms", message}
-                  };
-
-        socket = new WebSocket("ws://" + ip + ":" + port + "/");
-
-         continueProcess = true; 
-
-        socket.OnOpen += HandleConnectionOpen;
-        socket.OnMessage += HandleReceivedMessage;
-        socket.OnClose += HandleConnectionClosed;
-        
-        // Enable the Per-message Compression extension.
-        // Saved some bandwidth
-        socket.Compression = CompressionMethod.None;//Deflate;
-
-        socket.Connect();
-        
-        while (continueProcess)
+        var argsToSend = new Dictionary<string, string>
         {
-            if (parameters != null)
+            { "geoms", geomJson }
+        };
+
+        string uriString = "ws://" + ip_ + ":" + port_ + "/";
+        Debug.Log("GAMAGeometryExport: Connecting to " + uriString);
+        onStatusChanged?.Invoke("Connecting to " + uriString + "...");
+
+        using (var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(DefaultTimeoutSeconds)))
+        using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(externalToken, timeoutCts.Token))
+        using (var client = new ClientWebSocket())
+        {
+            try
             {
-                ExportGeoms();
-                continueProcess = false;
+                await client.ConnectAsync(new Uri(uriString), linkedCts.Token);
+
+                var jsonId = new Dictionary<string, string>
+                {
+                    { "type", "connection" },
+                    { "id", "geomexporter" },
+                    { "heartbeat", "5000" }
+                };
+                await SendTextAsync(client, JsonConvert.SerializeObject(jsonId), linkedCts.Token);
+                Debug.Log("GAMAGeometryExport: Connection opened");
+                onStatusChanged?.Invoke("Connected. Add player 'geomexporter' in middleware...");
+
+                bool initDataRequested = false;
+
+                while (client.State == WebSocketState.Open && !linkedCts.IsCancellationRequested)
+                {
+                    string message = await ReceiveTextMessageAsync(client, linkedCts.Token);
+                    if (message == null) break;
+
+                    HandleReceivedMessage(message, client, ref initDataRequested, linkedCts.Token, onStatusChanged);
+
+                    if (parameters != null)
+                    {
+                        onStatusChanged?.Invoke("Sending geometries to GAMA...");
+                        await SendExecutableAskAsync(client, "receive_geometries", argsToSend, linkedCts.Token);
+                        Debug.Log("GAMAGeometryExport: Geometries exported successfully.");
+                        onStatusChanged?.Invoke("Export completed successfully.");
+                        return true;
+                    }
+                }
             }
-           
+            catch (OperationCanceledException)
+            {
+                string reason = externalToken.IsCancellationRequested
+                    ? "Export cancelled by user."
+                    : "Export timed out after " + DefaultTimeoutSeconds + " seconds.";
+                Debug.LogWarning("GAMAGeometryExport: " + reason);
+                onStatusChanged?.Invoke(reason);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError("GAMAGeometryExport: Error - " + ex.Message);
+                onStatusChanged?.Invoke("Error: " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                await CloseClientSafelyAsync(client);
+            }
         }
-       
+
+        return false;
     }
 
-    void HandleConnectionClosed(object sender, CloseEventArgs e)
+    private void HandleReceivedMessage(
+        string rawMessage,
+        ClientWebSocket client,
+        ref bool initDataRequested,
+        CancellationToken token,
+        Action<string> onStatusChanged)
     {
-        continueProcess = false;
-    }
+        if (string.IsNullOrEmpty(rawMessage)) return;
 
-    void HandleConnectionOpen(object sender, System.EventArgs e)
-    {
-        var jsonId = new Dictionary<string, string> {
-                {"type", "connection"},
-                { "id", "geomexporter" },
-                { "heartbeat", "5000"}
-            };
-        string jsonStringId = JsonConvert.SerializeObject(jsonId);
-        SendMessageToServer(jsonStringId, new Action<bool>((success) => {
-            if (success) { }
-        }));
-        Debug.Log("ConnectionManager: Connection opened");
-
-
-    }
-
-    private void ExportGeoms()
-    {
-        Debug.Log("export Geom");
-        if (parameters != null )
+        JObject jsonObj;
+        try
         {
-           
-          
-            SendExecutableAsk("receive_geometries", argsToSend);
+            jsonObj = JObject.Parse(rawMessage);
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning("GAMAGeometryExport: Invalid JSON received - " + ex.Message);
+            return;
+        }
 
-           
-            continueProcess = false;
+        string type = jsonObj.Value<string>("type");
+        if (string.IsNullOrEmpty(type)) return;
 
+        if (type.Equals("ping"))
+        {
+            _ = SendTextAsync(client, "{\"type\":\"pong\"}", token);
+        }
+        else if (type.Equals("json_output"))
+        {
+            JObject content = jsonObj["contents"] as JObject;
+            if (content == null) return;
+            string firstKey = content.Properties().Select(pp => pp.Name).FirstOrDefault();
+            HandleServerMessageReceived(firstKey, content.ToString(Formatting.None));
+        }
+        else if (type.Equals("json_state"))
+        {
+            bool inGame = jsonObj.Value<bool>("in_game");
+            if (inGame && !initDataRequested)
+            {
+                initDataRequested = true;
+                onStatusChanged?.Invoke("Authenticated. Waiting for simulation parameters...");
+                var args = new Dictionary<string, string> { { "id", "geomexporter" } };
+                _ = SendExecutableAskAsync(client, "send_init_data", args, token);
+            }
         }
     }
 
-    void HandleServerMessageReceived(string firstKey, String content)
+    private void HandleServerMessageReceived(string firstKey, string content)
     {
-
-        if (content == null || content.Equals("{}")) return;
-        else if (content.Contains("precision"))
+        if (string.IsNullOrEmpty(content) || content.Equals("{}")) return;
+        if (firstKey == null && content.Contains("precision"))
             firstKey = "precision";
 
-        switch (firstKey)
+        if ("precision".Equals(firstKey))
         {
-            // handle general informations about the simulation
-            case "precision":
-                parameters = ConnectionParameter.CreateFromJSON(content);
-                Debug.Log("Received parameter data");
-                break;
-
-            // handle geometries sent by GAMA at the beginning of the simulation
-           
+            parameters = ConnectionParameter.CreateFromJSON(content);
+            Debug.Log("GAMAGeometryExport: Received parameter data");
         }
-
     }
-    void HandleReceivedMessage(object sender, MessageEventArgs e)
+
+    private static async Task SendExecutableAskAsync(
+        ClientWebSocket client,
+        string action,
+        Dictionary<string, string> arguments,
+        CancellationToken token)
     {
-
-        if (e.IsText)
+        var payload = new Dictionary<string, string>
         {
-            JObject jsonObj = JObject.Parse(e.Data);
-            string type = (string)jsonObj["type"];
+            { "type", "ask" },
+            { "action", action },
+            { "args", JsonConvert.SerializeObject(arguments) },
+            { "agent", AgentToSendInfo }
+        };
+        await SendTextAsync(client, JsonConvert.SerializeObject(payload), token);
+    }
 
+    private static async Task SendTextAsync(ClientWebSocket client, string message, CancellationToken token)
+    {
+        if (client.State != WebSocketState.Open) return;
+        byte[] bytes = Encoding.UTF8.GetBytes(message);
+        await client.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token);
+    }
 
-            if (type.Equals("json_output"))
+    private static async Task<string> ReceiveTextMessageAsync(ClientWebSocket client, CancellationToken token)
+    {
+        byte[] buffer = new byte[8192];
+        using (var ms = new MemoryStream())
+        {
+            WebSocketReceiveResult result;
+            do
             {
-                JObject content = (JObject)jsonObj["contents"];
-                String firstKey = content.Properties().Select(pp => pp.Name).FirstOrDefault();
-                HandleServerMessageReceived(firstKey, content.ToString());
-                 
-            } 
-            else if (type.Equals("json_state"))
-            {
+                result = await client.ReceiveAsync(new ArraySegment<byte>(buffer), token);
+                if (result.MessageType == WebSocketMessageType.Close)
+                    return null;
 
-                Boolean inGame = (Boolean)jsonObj["in_game"];
-                if ( inGame)
-                {
-                    Dictionary<string, string> args = new Dictionary<string, string> {
-                         {"id", "geomexporter" }
-                    };
-                   
-                    SendExecutableAsk("send_init_data", args);
+                ms.Write(buffer, 0, result.Count);
+            }
+            while (!result.EndOfMessage);
 
-                }
-            } 
+            if (result.MessageType != WebSocketMessageType.Text)
+                return string.Empty;
+
+            return Encoding.UTF8.GetString(ms.ToArray());
         }
     }
 
-
+    private static async Task CloseClientSafelyAsync(ClientWebSocket client)
+    {
+        try
+        {
+            if (client.State == WebSocketState.Open || client.State == WebSocketState.CloseReceived)
+            {
+                using (var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+                {
+                    await client.CloseAsync(WebSocketCloseStatus.NormalClosure, "Done", closeCts.Token);
+                }
+            }
+        }
+        catch
+        {
+            // Ignore close errors during cleanup
+        }
+    }
 }

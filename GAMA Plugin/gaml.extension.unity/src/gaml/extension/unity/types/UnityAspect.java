@@ -192,7 +192,7 @@ public class UnityAspect implements IValue {
 				map.put("red", -1);
 				map.put("green", -1);
 				map.put("blue", -1);
-				map.put("alpha", 0.0);
+				map.put("alpha", 0);
 				
 			}
 			map.put("material", material);
@@ -218,7 +218,10 @@ public class UnityAspect implements IValue {
 
 	@Override
 	public IValue copy(IScope scope) throws GamaRuntimeException {
-		return null;
+		if (prefabAspect) {
+			return new UnityAspect(prefab, size, rotation_coeff, rotation_offset, y_offset, precision);
+		}
+		return new UnityAspect(height, material, color, precision);
 	}
 
 	@Override

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.XR.Interaction.Toolkit;
@@ -9,17 +10,22 @@ using UnityEngine.XR.Interaction.Toolkit.Inputs.Simulation;
 public class SimulationManager : MonoBehaviour
 {
     [SerializeField] protected InputActionReference primaryRightHandButton = null;
-  
+
     [Header("Base GameObjects")]
     [SerializeField] protected GameObject player;
     [SerializeField] protected GameObject Ground;
+
+    [Header("Performance")]
+    [Tooltip("Reuse despawned dynamic prefab GameObjects instead of calling Instantiate/Destroy each simulation step.")]
+    [SerializeField] protected bool enableAgentPooling = true;
 
 
     // optional: define a scale between GAMA and Unity for the location given
     [Header("Coordinate conversion parameters")]
     protected float GamaCRSCoefX = 1.0f;
     protected float GamaCRSCoefY = 1.0f;
-     protected float GamaCRSOffsetX = 0.0f;
+    protected float GamaCRSCoefZ = 1.0f;
+    protected float GamaCRSOffsetX = 0.0f;
     protected float GamaCRSOffsetY = 0.0f;
 
 
@@ -37,9 +43,24 @@ public class SimulationManager : MonoBehaviour
     public static event Action<GameState> OnGameStateChanged;
     // called when the game is restarted
     public static event Action OnGameRestarted;
-
-    // called when the world data is received
-    //    public static event Action<WorldJSONInfo> OnWorldDataReceived;
+    // called when a non-standard custom JSON message arrives from GAMA
+    public static event Action<string> OnCustomMessageReceived;
+    // called after a WorldJSONInfo packet is processed (init or dynamic tick)
+    public static event Action<WorldJSONInfo> OnWorldDataProcessed;
+    // called when GAMA connection parameters (precision, speed, world size) are received
+    public static event Action<ConnectionParameter> OnParametersReceived;
+    // called when a dynamic or static agent GameObject is spawned / acquired
+    public static event Action<GameObject, PropertiesGAMA> OnAgentSpawned;
+    // called right before a dynamic agent GameObject is returned to pool or destroyed
+    public static event Action<GameObject> OnAgentDespawned;
+    // called on XRI agent interactions (in addition to virtual overrides)
+    public static event Action<HoverEnterEventArgs> OnAgentHoverEntered;
+    public static event Action<HoverExitEventArgs> OnAgentHoverExited;
+    public static event Action<SelectEnterEventArgs> OnAgentSelected;
+    // called when primaryRightHandButton is triggered
+    public static event Action OnMainButtonTriggered;
+    // called when GAMA enables or disables player movement
+    public static event Action<bool> OnPlayerMovementToggled;
     // ########################################################################
 
     protected Dictionary<string, List<object>> geometryMap;
@@ -93,6 +114,51 @@ public class SimulationManager : MonoBehaviour
     protected WallInfo dataWall;
     protected EnableMoveInfo enableMove;
 
+    private readonly Queue<DEMData> pendingDemUpdates = new Queue<DEMData>();
+    private readonly Queue<DEMDataLoc> pendingDemLocUpdates = new Queue<DEMDataLoc>();
+    private readonly Queue<TeleoportAreaInfo> pendingTeleportUpdates = new Queue<TeleoportAreaInfo>();
+    private readonly Queue<WallInfo> pendingWallUpdates = new Queue<WallInfo>();
+    private readonly Queue<EnableMoveInfo> pendingEnableMoveUpdates = new Queue<EnableMoveInfo>();
+    private readonly Queue<AnimationInfo> pendingAnimationUpdates = new Queue<AnimationInfo>();
+    private bool isSubscribedToConnection = false;
+    private Transform wallsRoot = null;
+    private Transform poolRoot = null;
+    private Camera cachedMainCamera = null;
+    private IGamaPlayerController gamaPlayerController = null;
+
+    // Performance caches (zero-GC hot paths)
+    private readonly Dictionary<string, Queue<GameObject>> prefabPools = new Dictionary<string, Queue<GameObject>>();
+    private readonly Dictionary<GameObject, Animator> animatorCache = new Dictionary<GameObject, Animator>();
+    private readonly HashSet<GameObject> toFollowSet = new HashSet<GameObject>();
+    private readonly Dictionary<string, string> playerPositionArgs = new Dictionary<string, string>(5)
+    {
+        { "id", string.Empty },
+        { "x", "0" },
+        { "y", "0" },
+        { "z", "0" },
+        { "angle", "0" }
+    };
+    private readonly Dictionary<string, string> followArgs = new Dictionary<string, string>(3)
+    {
+        { "ids", string.Empty },
+        { "points", string.Empty },
+        { "sep", string.Empty }
+    };
+    private readonly StringBuilder followNamesBuilder = new StringBuilder(256);
+    private readonly StringBuilder followPointsBuilder = new StringBuilder(512);
+    private readonly List<Collider> scratchColliders = new List<Collider>(8);
+
+    private static readonly int[] ColorPropertyIds =
+    {
+        Shader.PropertyToID("_BaseColor"),
+        Shader.PropertyToID("_Color"),
+        Shader.PropertyToID("_MainColor"),
+        Shader.PropertyToID("Color"),
+        Shader.PropertyToID("BaseColor")
+    };
+    private static MaterialPropertyBlock sharedColorBlock = null;
+    private static readonly List<Renderer> ScratchRenderers = new List<Renderer>(16);
+
 
     protected float TimeSendInit = 0.5f;
     protected float TimerSendInit ;
@@ -105,51 +171,77 @@ public class SimulationManager : MonoBehaviour
 
     // ############################################ UNITY FUNCTIONS ############################################
     void Awake()
-    { 
+    {
         hasSimulator = UnityEngine.Object.FindFirstObjectByType<XRDeviceSimulator>() != null;
-        connectionID.Add("id", ConnectionManager.Instance.GetConnectionId());
+        string id = ConnectionManager.Instance != null
+            ? ConnectionManager.Instance.GetConnectionId()
+            : StaticInformation.getId();
+        connectionID["id"] = id;
         Debug.Log("Simulation Manager");
         Instance = this;
         SelectedObjects = new List<GameObject>();
-        // toDelete = new List<GameObject>();
 
-       locomotion = new List<GameObject>(GameObject.FindGameObjectsWithTag("locomotion"));
-        mh = player.GetComponentInChildren<MoveHorizontal>();
-        mv = player.GetComponentInChildren<MoveVertical>();
-         
-        XROrigin = player.transform;
+        locomotion = new List<GameObject>(GameObject.FindGameObjectsWithTag("locomotion"));
+        if (player != null)
+        {
+            mh = player.GetComponentInChildren<MoveHorizontal>();
+            mv = player.GetComponentInChildren<MoveVertical>();
+            gamaPlayerController = player.GetComponentInChildren<IGamaPlayerController>();
+            XROrigin = player.transform;
+        }
+        cachedMainCamera = Camera.main;
         playerMovement(false);
         toFollow = new List<GameObject>();
-
-       
     }
 
-
-    void OnEnable()
+    private void SubscribeToConnectionEvents()
     {
+        if (isSubscribedToConnection) return;
+
         if (ConnectionManager.Instance != null)
         {
             ConnectionManager.Instance.OnServerMessageReceived += HandleServerMessageReceived;
             ConnectionManager.Instance.OnConnectionAttempted += HandleConnectionAttempted;
             ConnectionManager.Instance.OnConnectionStateChanged += HandleConnectionStateChanged;
-            Debug.Log("SimulationManager: OnEnable");
+            isSubscribedToConnection = true;
+            Debug.Log("SimulationManager: Subscribed to ConnectionManager events");
         }
         else
         {
-            Debug.Log("No connection manager");
+            Debug.LogWarning("SimulationManager: No ConnectionManager instance found yet");
         }
+    }
+
+    private void UnsubscribeFromConnectionEvents()
+    {
+        if (!isSubscribedToConnection) return;
+
+        if (ConnectionManager.Instance != null)
+        {
+            ConnectionManager.Instance.OnServerMessageReceived -= HandleServerMessageReceived;
+            ConnectionManager.Instance.OnConnectionAttempted -= HandleConnectionAttempted;
+            ConnectionManager.Instance.OnConnectionStateChanged -= HandleConnectionStateChanged;
+        }
+        isSubscribedToConnection = false;
+    }
+
+    void OnEnable()
+    {
+        SubscribeToConnectionEvents();
     }
 
     void OnDisable()
     {
         Debug.Log("SimulationManager: OnDisable");
-        ConnectionManager.Instance.OnServerMessageReceived -= HandleServerMessageReceived;
-        ConnectionManager.Instance.OnConnectionAttempted -= HandleConnectionAttempted;
-        ConnectionManager.Instance.OnConnectionStateChanged -= HandleConnectionStateChanged;
+        UnsubscribeFromConnectionEvents();
     }
 
     void OnDestroy()
     {
+        UnsubscribeFromConnectionEvents();
+        prefabPools.Clear();
+        animatorCache.Clear();
+        toFollowSet.Clear();
         Debug.Log("SimulationManager: OnDestroy");
     }
 
@@ -157,17 +249,14 @@ public class SimulationManager : MonoBehaviour
     {
         geometryMap = new Dictionary<string, List<object>>();
         handleGeometriesRequested = false;
-        // handlePlayerParametersRequested = false;
         handleGroundParametersRequested = false;
-        OnEnable();
+        SubscribeToConnectionEvents();
     }
 
-
-    void FixedUpdate()
+    private void ProcessSimulationTick()
     {
-
-        if (sendMessageToReactivatePositionSent)
-        { 
+        if (sendMessageToReactivatePositionSent && ConnectionManager.Instance != null)
+        {
             ConnectionManager.Instance.SendExecutableAsk("player_position_updated", connectionID);
             sendMessageToReactivatePositionSent = false;
         }
@@ -176,49 +265,55 @@ public class SimulationManager : MonoBehaviour
         {
             InitGroundParameters();
             handleGroundParametersRequested = false;
-
-           // Debug.Log("handleGroundParametersRequested: " + handleGroundParametersRequested);
-
         }
 
-        if (handleGeometriesRequested && infoWorld != null && infoWorld.isInit)// && propertyMap != null)
+        if (handleGeometriesRequested && infoWorld != null && infoWorld.isInit)
         {
-
             sendMessageToReactivatePositionSent = true;
             GenerateGeometries(true, null);
             handleGeometriesRequested = false;
             UpdateGameState(GameState.GAME);
-         
-
         }
+
         if (infoWorld != null && !infoWorld.isInit && IsGameState(GameState.LOADING_DATA))
         {
             infoWorld = null;
         }
-        if (converter != null && data != null)
+
+        if (converter != null)
         {
-            manageUpdateTerrain();
+            while (pendingDemUpdates.Count > 0)
+            {
+                data = pendingDemUpdates.Dequeue();
+                manageUpdateTerrain();
+            }
+            while (pendingDemLocUpdates.Count > 0)
+            {
+                dataLoc = pendingDemLocUpdates.Dequeue();
+                manageSetValueTerrain();
+            }
+            while (pendingTeleportUpdates.Count > 0)
+            {
+                dataTeleport = pendingTeleportUpdates.Dequeue();
+                manageTeleportationArea();
+            }
+            while (pendingWallUpdates.Count > 0)
+            {
+                dataWall = pendingWallUpdates.Dequeue();
+                manageWalls();
+            }
         }
-        if (converter != null && dataLoc != null)
+
+        while (pendingEnableMoveUpdates.Count > 0)
         {
-            manageSetValueTerrain();
-        }
-        if (converter != null && dataTeleport != null)
-        {
-            manageTeleportationArea();
-        }
-        if (converter != null &&  dataWall != null)
-        {
-            manageWalls();
-        }
-        if (enableMove != null)
-        {
+            enableMove = pendingEnableMoveUpdates.Dequeue();
             playerMovement(enableMove.enableMove);
             enableMove = null;
         }
 
-        if (infoAnimation != null)
+        while (pendingAnimationUpdates.Count > 0)
         {
+            infoAnimation = pendingAnimationUpdates.Dequeue();
             updateAnimation();
             infoAnimation = null;
         }
@@ -227,7 +322,7 @@ public class SimulationManager : MonoBehaviour
         {
             if (TimerSendInit > 0)
                 TimerSendInit -= Time.deltaTime;
-            if (TimerSendInit <= 0)
+            if (TimerSendInit <= 0 && ConnectionManager.Instance != null)
             {
                 TimerSendInit = TimeSendInit;
                 ConnectionManager.Instance.SendExecutableAsk("send_init_data", connectionID);
@@ -236,14 +331,12 @@ public class SimulationManager : MonoBehaviour
 
         if (IsGameState(GameState.GAME))
         {
-           // Debug.Log("readyToSendPosition: " + readyToSendPosition + " readyToSendPositionInit:" + readyToSendPositionInit + " TimerSendPosition: "+ TimerSendPosition);
-            if ((readyToSendPosition && TimerSendPosition <= 0.0f)|| readyToSendPositionInit)
+            if ((readyToSendPosition && TimerSendPosition <= 0.0f) || readyToSendPositionInit)
                 UpdatePlayerPosition();
             UpdateGameToFollowPosition();
             if (infoWorld != null && !infoWorld.isInit)
                 UpdateAgentsList();
         }
-
     }
 
     private void Update()
@@ -255,25 +348,24 @@ public class SimulationManager : MonoBehaviour
             TimerSendPosition -= Time.deltaTime;
         }
         if (currentTimePing > 0)
-        { 
+        {
             currentTimePing -= Time.deltaTime;
-            if (currentTimePing <= 0)
+            if (currentTimePing <= 0 && ConnectionManager.Instance != null)
             {
                 Debug.Log("Try to reconnect to the server");
                 ConnectionManager.Instance.Reconnect();
             }
         }
 
+        // Run GAMA world synchronization once per rendered frame instead of FixedUpdate
+        // to avoid multi-step physics catch-up spikes on standalone VR headsets.
+        ProcessSimulationTick();
 
-        if (primaryRightHandButton != null && primaryRightHandButton.action.triggered)
+        if (primaryRightHandButton != null && primaryRightHandButton.action != null && primaryRightHandButton.action.triggered)
         {
             TriggerMainButton();
+            OnMainButtonTriggered?.Invoke();
         }
-      /*  if (TryReconnectButton != null && TryReconnectButton.action.triggered)
-        {
-            Debug.Log("TryReconnectButton activated");
-            TryReconnect();
-        }*/
 
         OtherUpdate();
     }
@@ -283,40 +375,49 @@ public class SimulationManager : MonoBehaviour
 
     private void updateAnimation()
     {
+        if (infoAnimation == null || infoAnimation.names == null) return;
 
-        foreach (String n in infoAnimation.names) {
-            if (!geometryMap.ContainsKey(n)) continue;            
-            List<object> o = geometryMap[n];
-            
-            if (o == null && o.Count == 0) continue;
+        foreach (String n in infoAnimation.names)
+        {
+            if (!geometryMap.TryGetValue(n, out List<object> o)) continue;
+            if (o == null || o.Count == 0) continue;
+
             GameObject obj = (GameObject)o[0];
+            if (obj == null) continue;
 
-            Animator m_animator = obj.GetComponent<Animator>();
-            if (m_animator == null)
+            if (!animatorCache.TryGetValue(obj, out Animator m_animator))
             {
-                m_animator = obj.GetComponentInChildren<Animator>();
+                m_animator = obj.GetComponent<Animator>();
+                if (m_animator == null)
+                {
+                    m_animator = obj.GetComponentInChildren<Animator>();
+                }
+                animatorCache[obj] = m_animator;
             }
 
             if (m_animator != null)
             {
-                foreach (ParameterVal p in infoAnimation.parameters)
+                if (infoAnimation.parameters != null)
                 {
-                    if (p.type.Equals("int"))
-                        m_animator.SetInteger(p.key, p.intVal);
-                    else if (p.type.Equals("float"))
-                        m_animator.SetFloat(p.key, p.floatVal);
-                    else if (p.type.Equals("bool"))
-                        m_animator.SetBool(p.key, p.boolVal);
+                    foreach (ParameterVal p in infoAnimation.parameters)
+                    {
+                        if (p.type.Equals("int"))
+                            m_animator.SetInteger(p.key, p.intVal);
+                        else if (p.type.Equals("float"))
+                            m_animator.SetFloat(p.key, p.floatVal);
+                        else if (p.type.Equals("bool"))
+                            m_animator.SetBool(p.key, p.boolVal);
+                    }
                 }
-                foreach (String t in infoAnimation.triggers)
+                if (infoAnimation.triggers != null)
                 {
-                    m_animator.SetTrigger(t);
-
+                    foreach (String t in infoAnimation.triggers)
+                    {
+                        m_animator.SetTrigger(t);
+                    }
                 }
             }
-           
         }
-       
     }
     private void manageTeleportationArea()
     {
@@ -334,11 +435,12 @@ public class SimulationManager : MonoBehaviour
                 ta = o.GetComponent<UnityEngine.XR.Interaction.Toolkit.Locomotion.Teleportation.TeleportationArea>();
                 if (ta != null)
                 {
-                    foreach(Collider col in ta.colliders)
+                    foreach (Collider col in ta.colliders)
                     {
-                        GameObject.DestroyImmediate(col.gameObject);
+                        if (col != null)
+                            GameObject.Destroy(col.gameObject);
                     }
-                    ta.colliders.Clear(); 
+                    ta.colliders.Clear();
                 }
                 break;
                 
@@ -375,7 +477,8 @@ public class SimulationManager : MonoBehaviour
 
             obj.transform.position = new Vector3(obj.transform.position.x, obj.transform.position.y + YoffSet, obj.transform.position.z);
             MeshCollider mc = obj.AddComponent<MeshCollider>();
-            mc.sharedMesh = polyGen.bottomMesh;
+            MeshFilter mf = obj.GetComponent<MeshFilter>();
+            mc.sharedMesh = mf != null && mf.sharedMesh != null ? mf.sharedMesh : polyGen.bottomMesh;
             obj.transform.parent = ta.gameObject.transform;
             ta.colliders.Add(mc);
            
@@ -397,17 +500,19 @@ public class SimulationManager : MonoBehaviour
             polyGen.Init(converter);
         }
 
-        GameObject wallObj = new GameObject("Walls");
+        if (wallsRoot == null)
+        {
+            wallsRoot = new GameObject("Walls").transform;
+        }
 
-        GameObject[] objs =   GameObject.FindGameObjectsWithTag("InvisibleWall");
+        GameObject[] objs = GameObject.FindGameObjectsWithTag("InvisibleWall");
         foreach (GameObject o in objs)
         {
             if (o.name.Equals(dataWall.wallId))
-            GameObject.DestroyImmediate(o);
-
+                GameObject.Destroy(o);
         }
 
-        for (int i = 0; i < dataWall.pointsGeom.Count;i++ )
+        for (int i = 0; i < dataWall.pointsGeom.Count; i++)
         {
             List<int> pt = dataWall.pointsGeom[i].c;
             float YoffSet = (0.0f + dataWall.offsetYGeom[i]) / (0.0f + parameters.precision);
@@ -424,13 +529,14 @@ public class SimulationManager : MonoBehaviour
             prop.is3D = true;
             prop.toFollow = false;
 
-           GameObject obj = polyGen.GeneratePolygons(false, dataWall.wallId, pt.ToArray(), prop, parameters.precision);
-        
+            GameObject obj = polyGen.GeneratePolygons(false, dataWall.wallId, pt.ToArray(), prop, parameters.precision);
+
             obj.transform.position = new Vector3(obj.transform.position.x, obj.transform.position.y + YoffSet, obj.transform.position.z);
-            obj.transform.parent = wallObj.transform;
+            obj.transform.parent = wallsRoot;
+            obj.tag = "InvisibleWall";
             MeshCollider mc = obj.AddComponent<MeshCollider>();
-            mc.sharedMesh = polyGen.surroundMesh;
-            
+            MeshFilter mf = obj.GetComponent<MeshFilter>();
+            mc.sharedMesh = mf != null && mf.sharedMesh != null ? mf.sharedMesh : polyGen.surroundMesh;
         }
 
         dataWall = null;
@@ -521,19 +627,28 @@ public class SimulationManager : MonoBehaviour
 
     void playerMovement(Boolean active)
     {
-        foreach (GameObject loc in locomotion)
+        if (gamaPlayerController != null)
         {
-            loc.SetActive(active);
+            gamaPlayerController.SetMovementEnabled(active);
         }
-         if (mh != null)
-         {
-             mh.enabled = active;
-         }
-         if (mv != null)
-         {
-             mv.enabled = active;
-         }
+
+        if (locomotion != null)
+        {
+            foreach (GameObject loc in locomotion)
+            {
+                if (loc != null) loc.SetActive(active);
+            }
+        }
+        if (mh != null)
+        {
+            mh.enabled = active;
+        }
+        if (mv != null)
+        {
+            mv.enabled = active;
+        }
         readyToSendPositionInit = active;
+        OnPlayerMovementToggled?.Invoke(active);
     }
 
 
@@ -584,25 +699,21 @@ public class SimulationManager : MonoBehaviour
                     }
                     else
                     {
-
-                        obj2.transform.position = new Vector3(0, -100, 0);
                         geometryMap.Remove(name);
-                        if (toFollow != null && toFollow.Contains(obj2))
-                            toFollow.Remove(obj2);
-
-                        GameObject.Destroy(obj2);
+                        ReleaseOrDestroyAgent(obj2, p);
                         obj = instantiatePrefab(name, prop, initGame);
-
                     }
 
                 }
                 List<int> pt = infoWorld.pointsLoc[cptPrefab].c;
-                Vector3 pos = converter.fromGAMACRS(pt[0], pt[1], pt[2]);
-                pos.y += prop.yOffsetF;
-                float rot = prop.rotationCoeffF * ((0.0f + pt[3]) / parameters.precision) + prop.rotationOffsetF;
-                obj.transform.SetPositionAndRotation(pos, Quaternion.AngleAxis(rot, Vector3.up));
-                //obj.SetActive(true);
-                if(toRemove != null) toRemove.Remove(name);
+                if (obj != null)
+                {
+                    Vector3 pos = converter.fromGAMACRS(pt[0], pt[1], pt[2]);
+                    pos.y += prop.yOffsetF;
+                    float rot = prop.rotationCoeffF * ((0.0f + pt[3]) / parameters.precision) + prop.rotationOffsetF;
+                    obj.transform.SetPositionAndRotation(pos, Quaternion.AngleAxis(rot, Vector3.up));
+                }
+                if (toRemove != null) toRemove.Remove(name);
                 cptPrefab++;
 
             }
@@ -656,11 +767,12 @@ public class SimulationManager : MonoBehaviour
         if (infoWorld.attributes != null && infoWorld.attributes.Count > 0)
             ManageAttributes(infoWorld.attributes);
 
-
         if (initGame)
             AdditionalInitAfterGeomLoading();
 
+        WorldJSONInfo processedWorld = infoWorld;
         infoWorld = null;
+        OnWorldDataProcessed?.Invoke(processedWorld);
     }
 
 
@@ -750,137 +862,218 @@ public class SimulationManager : MonoBehaviour
 
     private void UpdateGameToFollowPosition()
     {
-        if (toFollow.Count > 0)
+        if (toFollow == null || toFollow.Count == 0 || converter == null || ConnectionManager.Instance == null)
+            return;
+
+        followNamesBuilder.Clear();
+        followPointsBuilder.Clear();
+        string sep = ConnectionManager.Instance.GetMessageSeparator();
+
+        for (int i = 0; i < toFollow.Count; i++)
         {
+            GameObject obj = toFollow[i];
+            if (obj == null) continue;
 
+            followNamesBuilder.Append(obj.name).Append(sep);
+            converter.toGAMACRS3D(obj.transform.position, out int gx, out int gy, out int gz);
 
-            String names = "";
-            String points = "";
-            string sep = ConnectionManager.Instance.GetMessageSeparator();
-
-            foreach (GameObject obj in toFollow)
-            {
-                names += obj.name + sep;
-                List<int> p = converter.toGAMACRS3D(obj.transform.position);
-
-                points += p[0] + sep;
-
-                points += p[1] + sep;
-                points += p[2] + sep;
-
-            }
-            Dictionary<string, string> args = new Dictionary<string, string> {
-            {"ids", names  },
-            {"points", points},
-            {"sep", sep}
-            };
-
-            ConnectionManager.Instance.SendExecutableAsk("move_geoms_followed", args);
-
+            followPointsBuilder.Append(gx).Append(sep)
+                .Append(gy).Append(sep)
+                .Append(gz).Append(sep);
         }
-    }
 
+        if (followNamesBuilder.Length == 0) return;
+
+        followArgs["ids"] = followNamesBuilder.ToString();
+        followArgs["points"] = followPointsBuilder.ToString();
+        followArgs["sep"] = sep;
+
+        ConnectionManager.Instance.SendExecutableAsk("move_geoms_followed", followArgs);
+    }
 
     // ############################################ UPDATERS ############################################
     private void UpdatePlayerPosition()
     {
-        Vector2 vF = new Vector2(Camera.main.transform.forward.x, Camera.main.transform.forward.z);
+        if (converter == null || parameters == null || XROrigin == null || ConnectionManager.Instance == null)
+            return;
+
+        if (cachedMainCamera == null)
+            cachedMainCamera = Camera.main;
+        if (cachedMainCamera == null)
+            return;
+
+        Transform camTransform = cachedMainCamera.transform;
+        Vector2 vF = new Vector2(camTransform.forward.x, camTransform.forward.z);
         Vector2 vR = new Vector2(transform.forward.x, transform.forward.z);
         vF.Normalize();
         vR.Normalize();
-        float c = vF.x * vR.x + vF.y * vR.y;
+        float c = Mathf.Clamp(vF.x * vR.x + vF.y * vR.y, -1.0f, 1.0f);
         float s = vF.x * vR.y - vF.y * vR.x;
-        int angle = (int)(((s > 0) ? -1.0 : 1.0) * (180 / Math.PI) * Math.Acos(c) * parameters.precision);
+        int angle = (int)(((s > 0) ? -1.0 : 1.0) * (180.0 / Math.PI) * Math.Acos(c) * parameters.precision);
 
+        Vector3 v = hasSimulator
+            ? camTransform.localPosition + XROrigin.localPosition
+            : XROrigin.localPosition;
 
+        converter.toGAMACRS3D(v, out int gx, out int gy, out int gz);
+        playerPositionArgs["id"] = ConnectionManager.Instance.GetConnectionId();
+        playerPositionArgs["x"] = gx.ToString();
+        playerPositionArgs["y"] = gy.ToString();
+        playerPositionArgs["z"] = gz.ToString();
+        playerPositionArgs["angle"] = angle.ToString();
 
-      //  Vector3 v = new Vector3(Camera.main.transform.position.x, Camera.main.transform.position.y - yOffsetCamera, Camera.main.transform.position.z);
-        Vector3 v = hasSimulator ? new Vector3(Camera.main.transform.localPosition.x + XROrigin.localPosition.x, Camera.main.transform.localPosition.y + XROrigin.localPosition.y,Camera.main.transform.localPosition.z + XROrigin.localPosition.z)
- : new Vector3(XROrigin.localPosition.x, XROrigin.localPosition.y, XROrigin.localPosition.z);
-
-        List<int> p = converter.toGAMACRS3D(v);
-        Dictionary<string, string> args = new Dictionary<string, string> {
-            {"id",ConnectionManager.Instance.GetConnectionId()  },
-            {"x", "" +p[0]},
-            {"y", "" +p[1]}, 
-            {"z", "" +p[2]},
-            {"angle", "" +angle}
-        };
-        
-        ConnectionManager.Instance.SendExecutableAsk("move_player_external", args);
+        ConnectionManager.Instance.SendExecutableAsk("move_player_external", playerPositionArgs);
 
         TimerSendPosition = TimeSendPosition;
     }
-   
+
+    private void TrackFollowedObject(GameObject obj)
+    {
+        if (obj != null && toFollowSet.Add(obj))
+        {
+            toFollow.Add(obj);
+        }
+    }
+
+    private void UntrackFollowedObject(GameObject obj)
+    {
+        if (obj != null && toFollowSet.Remove(obj))
+        {
+            toFollow.Remove(obj);
+        }
+    }
+
+    private void HandleSelectInteractionInternal(SelectEnterEventArgs ev)
+    {
+        SelectInteraction(ev);
+        OnAgentSelected?.Invoke(ev);
+    }
+
+    private void HandleHoverEnterInteractionInternal(HoverEnterEventArgs ev)
+    {
+        HoverEnterInteraction(ev);
+        OnAgentHoverEntered?.Invoke(ev);
+    }
+
+    private void HandleHoverExitInteractionInternal(HoverExitEventArgs ev)
+    {
+        HoverExitInteraction(ev);
+        OnAgentHoverExited?.Invoke(ev);
+    }
 
     private void instantiateGO(GameObject obj, String name, PropertiesGAMA prop)
     {
         obj.name = name;
         if (prop.toFollow)
         {
-            toFollow.Add(obj);
+            TrackFollowedObject(obj);
         }
-        if (prop.tag != null && !string.IsNullOrEmpty(prop.tag))
+        if (!string.IsNullOrEmpty(prop.tag))
             obj.tag = prop.tag;
 
         if (prop.isInteractable)
         {
             if (interactionManager == null)
                 interactionManager = GameObject.FindFirstObjectByType<XRInteractionManager>();
-          
-            UnityEngine.XR.Interaction.Toolkit.Interactables.XRBaseInteractable interaction = null;
+
+            UnityEngine.XR.Interaction.Toolkit.Interactables.XRBaseInteractable interaction;
             if (prop.isGrabable)
             {
-              
                 interaction = obj.AddComponent<UnityEngine.XR.Interaction.Toolkit.Interactables.XRGrabInteractable>();
                 Rigidbody rb = obj.GetComponent<Rigidbody>();
-                if (prop.constraints != null && prop.constraints.Count == 6)
+                if (rb != null && prop.constraints != null && prop.constraints.Count == 6)
                 {
-                    if (prop.constraints[0])
-                        rb.constraints = rb.constraints | RigidbodyConstraints.FreezePositionX;
-                    if (prop.constraints[1])
-                        rb.constraints = rb.constraints | RigidbodyConstraints.FreezePositionY;
-                    if (prop.constraints[2])
-                        rb.constraints = rb.constraints | RigidbodyConstraints.FreezePositionZ;
-                    if (prop.constraints[3])
-                        rb.constraints = rb.constraints | RigidbodyConstraints.FreezeRotationX;
-                    if (prop.constraints[4])
-                        rb.constraints = rb.constraints | RigidbodyConstraints.FreezeRotationY;
-                    if (prop.constraints[5])
-                        rb.constraints = rb.constraints | RigidbodyConstraints.FreezeRotationZ;
+                    if (prop.constraints[0]) rb.constraints |= RigidbodyConstraints.FreezePositionX;
+                    if (prop.constraints[1]) rb.constraints |= RigidbodyConstraints.FreezePositionY;
+                    if (prop.constraints[2]) rb.constraints |= RigidbodyConstraints.FreezePositionZ;
+                    if (prop.constraints[3]) rb.constraints |= RigidbodyConstraints.FreezeRotationX;
+                    if (prop.constraints[4]) rb.constraints |= RigidbodyConstraints.FreezeRotationY;
+                    if (prop.constraints[5]) rb.constraints |= RigidbodyConstraints.FreezeRotationZ;
                 }
-                
-
-
             }
             else
             {
-
                 interaction = obj.AddComponent<UnityEngine.XR.Interaction.Toolkit.Interactables.XRSimpleInteractable>();
-
-
             }
+
             if (interaction.colliders.Count == 0)
             {
-                Collider[] cs = obj.GetComponentsInChildren<Collider>();
-                if (cs != null)
+                scratchColliders.Clear();
+                obj.GetComponentsInChildren(true, scratchColliders);
+                for (int i = 0; i < scratchColliders.Count; i++)
                 {
-                    foreach (Collider c in cs)
-                    {
-                        interaction.colliders.Add(c);
-                    } 
+                    interaction.colliders.Add(scratchColliders[i]);
                 }
             }
+
             interaction.interactionManager = interactionManager;
             interaction.ProcessInteractable(XRInteractionUpdateOrder.UpdatePhase.Dynamic);
-            interaction.selectEntered.AddListener(SelectInteraction);
-            interaction.firstHoverEntered.AddListener(HoverEnterInteraction);
-            interaction.hoverExited.AddListener(HoverExitInteraction);
-
+            interaction.selectEntered.AddListener(HandleSelectInteractionInternal);
+            interaction.firstHoverEntered.AddListener(HandleHoverEnterInteractionInternal);
+            interaction.hoverExited.AddListener(HandleHoverExitInteractionInternal);
         }
+
+        OnAgentSpawned?.Invoke(obj, prop);
     }
 
+    private GameObject TryPopFromPool(PropertiesGAMA prop)
+    {
+        if (!enableAgentPooling || prop == null || string.IsNullOrEmpty(prop.id))
+            return null;
 
+        if (prefabPools.TryGetValue(prop.id, out Queue<GameObject> pool))
+        {
+            while (pool.Count > 0)
+            {
+                GameObject pooled = pool.Dequeue();
+                if (pooled != null)
+                    return pooled;
+            }
+        }
+        return null;
+    }
+
+    private void ReleaseOrDestroyAgent(GameObject obj, PropertiesGAMA prop)
+    {
+        if (obj == null) return;
+
+        OnAgentDespawned?.Invoke(obj);
+        UntrackFollowedObject(obj);
+        animatorCache.Remove(obj);
+
+        if (enableAgentPooling && prop != null && prop.hasPrefab && !string.IsNullOrEmpty(prop.id))
+        {
+            if (poolRoot == null)
+            {
+                GameObject rootObj = new GameObject("GAMA_AgentPool");
+                rootObj.SetActive(false);
+                poolRoot = rootObj.transform;
+            }
+
+            // Reset any runtime MaterialPropertyBlock overrides (e.g., hover/selection tint) before pooling
+            ScratchRenderers.Clear();
+            obj.GetComponentsInChildren(true, ScratchRenderers);
+            for (int i = 0; i < ScratchRenderers.Count; i++)
+            {
+                if (ScratchRenderers[i] != null)
+                    ScratchRenderers[i].SetPropertyBlock(null);
+            }
+
+            obj.SetActive(false);
+            obj.transform.SetParent(poolRoot, false);
+
+            if (!prefabPools.TryGetValue(prop.id, out Queue<GameObject> pool))
+            {
+                pool = new Queue<GameObject>();
+                prefabPools[prop.id] = pool;
+            }
+            pool.Enqueue(obj);
+            return;
+        }
+
+        obj.transform.position = new Vector3(0, -100, 0);
+        GameObject.Destroy(obj);
+    }
 
     private GameObject instantiatePrefab(String name, PropertiesGAMA prop, bool initGame)
     {
@@ -888,8 +1081,39 @@ public class SimulationManager : MonoBehaviour
         {
             prop.loadPrefab(parameters.precision);
         }
-        GameObject obj = Instantiate(prop.prefabObj);
+        if (prop.prefabObj == null)
+        {
+            Debug.LogWarning("SimulationManager: Could not load prefab '" + prop.prefab + "' for agent '" + name + "'");
+            return null;
+        }
+
         float scale = ((float)prop.size) / parameters.precision;
+        GameObject obj = !initGame ? TryPopFromPool(prop) : null;
+        bool reusedFromPool = obj != null;
+
+        if (reusedFromPool)
+        {
+            obj.transform.SetParent(null, false);
+            obj.transform.localScale = new Vector3(scale, scale, scale);
+            obj.name = name;
+            if (!string.IsNullOrEmpty(prop.tag))
+                obj.tag = prop.tag;
+            if (prop.toFollow)
+                TrackFollowedObject(obj);
+
+            if (obj.TryGetComponent<Rigidbody>(out var rb) && !rb.isKinematic)
+            {
+                rb.linearVelocity = Vector3.zero;
+                rb.angularVelocity = Vector3.zero;
+            }
+
+            obj.SetActive(true);
+            geometryMap[name] = new List<object>(2) { obj, prop };
+            OnAgentSpawned?.Invoke(obj, prop);
+            return obj;
+        }
+
+        obj = Instantiate(prop.prefabObj);
         obj.transform.localScale = new Vector3(scale, scale, scale);
         obj.SetActive(true);
 
@@ -899,68 +1123,53 @@ public class SimulationManager : MonoBehaviour
             {
                 foreach (LOD l in lod.GetLODs())
                 {
+                    if (l.renderers == null || l.renderers.Length == 0 || l.renderers[0] == null) continue;
                     GameObject b = l.renderers[0].gameObject;
                     Collider c = b.GetComponent<Collider>();
-                    if (c != null && c.bounds.extents.x == 0) 
+                    if (c != null && c.bounds.extents.x == 0)
                         c = null;
-                
+
                     if (c == null)
                     {
-                        BoxCollider bc = b.AddComponent<BoxCollider>();
+                        b.AddComponent<BoxCollider>();
                     }
-                    // b.tag = obj.tag;
-                    // b.name = obj.name;
-                    //bc.isTrigger = prop.isTrigger;
                 }
-
             }
             else
             {
                 Collider c = obj.GetComponent<Collider>();
-               if (c != null && c.bounds.extents.x == 0) 
+                if (c != null && c.bounds.extents.x == 0)
                     c = null;
                 if (c == null)
                 {
-                    BoxCollider bc = obj.AddComponent<BoxCollider>();
+                    obj.AddComponent<BoxCollider>();
                 }
-
-                // bc.isTrigger = prop.isTrigger;
             }
         }
-        List<object> pL = new List<object>();
-        pL.Add(obj); pL.Add(prop);
-        if (!initGame) geometryMap.Add(name, pL);
+
+        if (!initGame)
+        {
+            geometryMap[name] = new List<object>(2) { obj, prop };
+        }
         instantiateGO(obj, name, prop);
         return obj;
     }
 
-
-
     private void UpdateAgentsList()
     {
-
-
         ManageOtherInformation();
         toRemove.Clear();
         toRemove.UnionWith(geometryMap.Keys);
 
-        // foreach (List<object> obj in geometryMap.Values) {
-        //((GameObject) obj[0]).SetActive(false);
-        //}
-        // toRemove.addAll(toRemoveAfter.k);
         GenerateGeometries(false, toRemove);
 
-
-        // List<string> ids = new List<string>(geometryMap.Keys);
         foreach (string id in toRemove)
         {
             List<object> o = geometryMap[id];
             GameObject obj = (GameObject)o[0];
-            obj.transform.position = new Vector3(0, -100, 0);
+            PropertiesGAMA p = o.Count > 1 ? (PropertiesGAMA)o[1] : null;
             geometryMap.Remove(id);
-            if (toFollow.Contains(obj))
-                toFollow.Remove(obj);
-            GameObject.Destroy(obj);
+            ReleaseOrDestroyAgent(obj, p);
         }
     }
 
@@ -1012,24 +1221,41 @@ public class SimulationManager : MonoBehaviour
     }
 
 
-    private static readonly string[] colorNames = { "_BaseColor", "_Color", "_MainColor", "Color", "BaseColor" };
     static public void ChangeColor(GameObject obj, Color color)
     {
-        Renderer[] renderers = obj.gameObject.GetComponentsInChildren<Renderer>();
-        for (int i = 0; i < renderers.Length; i++)
+        if (obj == null) return;
+
+        if (sharedColorBlock == null)
+            sharedColorBlock = new MaterialPropertyBlock();
+
+        ScratchRenderers.Clear();
+        obj.GetComponentsInChildren(true, ScratchRenderers);
+
+        for (int i = 0; i < ScratchRenderers.Count; i++)
         {
-            Material mat = renderers[i].material;
-           
-            foreach (string prop in colorNames)
-            { 
-                if (mat.HasProperty(prop))
+            Renderer r = ScratchRenderers[i];
+            if (r == null) continue;
+
+            Material sharedMat = r.sharedMaterial;
+            if (sharedMat == null) continue;
+
+            r.GetPropertyBlock(sharedColorBlock);
+            for (int j = 0; j < ColorPropertyIds.Length; j++)
+            {
+                if (sharedMat.HasProperty(ColorPropertyIds[j]))
                 {
-                    mat.SetColor(prop, color);
-                    break; 
+                    sharedColorBlock.SetColor(ColorPropertyIds[j], color);
+                    break;
                 }
             }
-           
+            r.SetPropertyBlock(sharedColorBlock);
         }
+    }
+
+    private void DispatchCustomMessage(string content)
+    {
+        ManageOtherMessages(content);
+        OnCustomMessageReceived?.Invoke(content);
     }
     protected virtual void AdditionalInitAfterGeomLoading()
     {
@@ -1074,7 +1300,7 @@ public class SimulationManager : MonoBehaviour
 
             else
             {
-                ManageOtherMessages(content);
+                DispatchCustomMessage(content);
                 return;
             }
 
@@ -1086,7 +1312,7 @@ public class SimulationManager : MonoBehaviour
             // handle general informations about the simulation
             case "precision":
                 parameters = ConnectionParameter.CreateFromJSON(content);
-                converter = new CoordinateConverter(parameters.precision, GamaCRSCoefX, GamaCRSCoefY, GamaCRSCoefY, GamaCRSOffsetX, GamaCRSOffsetY, GamaCRSOffsetZ);
+                converter = new CoordinateConverter(parameters.precision, GamaCRSCoefX, GamaCRSCoefY, GamaCRSCoefZ, GamaCRSOffsetX, GamaCRSOffsetY, GamaCRSOffsetZ);
                 TimeSendPosition = (0.0f + parameters.minPlayerUpdateDuration) / (parameters.precision + 0.0f);
                 GameObject loc = (locomotion != null && locomotion.Count > 0) ? locomotion[0] : null;
                 if (loc != null)
@@ -1122,19 +1348,31 @@ public class SimulationManager : MonoBehaviour
                 handleGroundParametersRequested = true;
                 handleGeometriesRequested = true;
 
-                if ( parameters.cameraclippingfar != -1) Camera.main.farClipPlane = Convert.ToSingle(parameters.cameraclippingfar);
+                if (gamaPlayerController != null)
+                {
+                    gamaPlayerController.ApplyGamaParameters(parameters);
+                }
 
-                if (parameters.cameraclippingnear != -1) Camera.main.nearClipPlane = Convert.ToSingle(parameters.cameraclippingnear);
+                if (cachedMainCamera == null)
+                    cachedMainCamera = Camera.main;
+                if (cachedMainCamera != null)
+                {
+                    if (parameters.cameraclippingfar != -1) cachedMainCamera.farClipPlane = Convert.ToSingle(parameters.cameraclippingfar);
+                    if (parameters.cameraclippingnear != -1) cachedMainCamera.nearClipPlane = Convert.ToSingle(parameters.cameraclippingnear);
+                }
 
-
+                OnParametersReceived?.Invoke(parameters);
                 break;
 
             case "properties":
                 propertiesGAMA = AllProperties.CreateFromJSON(content);
                 propertyMap = new Dictionary<string, PropertiesGAMA>();
-                foreach (PropertiesGAMA p in propertiesGAMA.properties)
+                if (propertiesGAMA != null && propertiesGAMA.properties != null)
                 {
-                    propertyMap.Add(p.id, p);
+                    foreach (PropertiesGAMA p in propertiesGAMA.properties)
+                    {
+                        propertyMap[p.id] = p;
+                    }
                 }
                 break;
 
@@ -1151,25 +1389,25 @@ public class SimulationManager : MonoBehaviour
                 SceneManager.LoadScene("End of Game Menu");
                 break;
             case "rows":
-                data = DEMData.CreateFromJSON(content);
+                pendingDemUpdates.Enqueue(DEMData.CreateFromJSON(content));
                 break;
             case "wallId":
-                dataWall = WallInfo.CreateFromJSON(content);
+                pendingWallUpdates.Enqueue(WallInfo.CreateFromJSON(content));
                 break;
             case "teleportId":
-                dataTeleport = TeleoportAreaInfo.CreateFromJSON(content);
+                pendingTeleportUpdates.Enqueue(TeleoportAreaInfo.CreateFromJSON(content));
                 break;
             case "indexX":
-                dataLoc = DEMDataLoc.CreateFromJSON(content);
+                pendingDemLocUpdates.Enqueue(DEMDataLoc.CreateFromJSON(content));
                 break;
             case "enableMove":
-                enableMove = EnableMoveInfo.CreateFromJSON(content);
+                pendingEnableMoveUpdates.Enqueue(EnableMoveInfo.CreateFromJSON(content));
                 break;
             case "triggers":
-                infoAnimation = AnimationInfo.CreateFromJSON(content);
+                pendingAnimationUpdates.Enqueue(AnimationInfo.CreateFromJSON(content));
                 break;
             default:
-                ManageOtherMessages(content);
+                DispatchCustomMessage(content);
                 break;
         }
 
@@ -1222,6 +1460,23 @@ public class SimulationManager : MonoBehaviour
         return currentState;
     }
 
+    public bool TryGetAgent(string agentName, out GameObject agentObj)
+    {
+        if (geometryMap != null && !string.IsNullOrEmpty(agentName) && geometryMap.TryGetValue(agentName, out List<object> entry) && entry != null && entry.Count > 0)
+        {
+            agentObj = entry[0] as GameObject;
+            return agentObj != null;
+        }
+        agentObj = null;
+        return false;
+    }
+
+    public void SendActionToGama(string actionName, Dictionary<string, string> arguments = null)
+    {
+        if (ConnectionManager.Instance == null || string.IsNullOrEmpty(actionName)) return;
+        ConnectionManager.Instance.SendExecutableAsk(actionName, arguments ?? connectionID);
+    }
+
 
 }
 
@@ -1239,14 +1494,4 @@ public enum GameState
     GAME,
     END,
     CRASH
-}
-
-
-
-public static class Extensions
-{
-    public static bool TryGetComponent<T>(this GameObject obj, T result) where T : Component
-    {
-        return (result = obj.GetComponent<T>()) != null;
-    }
 }

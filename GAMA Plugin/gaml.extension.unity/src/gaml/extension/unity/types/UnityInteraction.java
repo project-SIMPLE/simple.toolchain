@@ -106,7 +106,8 @@ public class UnityInteraction implements IValue {
 
 	@Override
 	public IValue copy(IScope scope) throws GamaRuntimeException {
-		return null;
+		return new UnityInteraction(collider, interactable, grabable,
+				constraints != null ? constraints.copy(scope) : null);
 	}
 
 	@Override
