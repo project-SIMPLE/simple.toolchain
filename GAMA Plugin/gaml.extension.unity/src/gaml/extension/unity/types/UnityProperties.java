@@ -107,7 +107,10 @@ public class UnityProperties implements IValue {
 
 	@Override
 	public IValue copy(IScope scope) throws GamaRuntimeException {
-		return null;
+		return new UnityProperties(id, tag,
+				aspect != null ? (UnityAspect) aspect.copy(scope) : null,
+				interaction != null ? (UnityInteraction) interaction.copy(scope) : null,
+				toFollow);
 	}
 
 	@Override

@@ -178,11 +178,11 @@ public class AbstractUnityPlayer extends GamlAgent{
 	
 	
 	@getter (CAMERA_CLIPPING_PLANES_FAR)
-	public static Double setCameraClippingPlanesNear(final IAgent agent) {
+	public static Double getCameraClippingPlanesFar(final IAgent agent) {
 		return (Double) agent.getAttribute(CAMERA_CLIPPING_PLANES_FAR);
 	}
 	@setter(CAMERA_CLIPPING_PLANES_FAR)
-	public static void getCameraClippingPlanesNear(final IAgent agent, final Double val) {
+	public static void setCameraClippingPlanesFar(final IAgent agent, final Double val) {
 		agent.setAttribute(CAMERA_CLIPPING_PLANES_FAR, val);
 	}
 	

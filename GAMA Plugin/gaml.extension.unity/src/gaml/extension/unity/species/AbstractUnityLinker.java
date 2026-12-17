@@ -11,7 +11,8 @@
 package gaml.extension.unity.species;
 
 import java.util.ArrayList;
-import java.util.Hashtable;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -1078,7 +1079,7 @@ public class AbstractUnityLinker extends GamlAgent {
 		GamaPoint pt = scope.getGui().getMouseLocationInModel();
 		if (pt != null) {
 			IList<IAgent> ags = GamaListFactory.create();
-			for (String playerName : getPlayers(ag).keySet()) {
+			for (String playerName : new ArrayList<>(getPlayers(ag).keySet())) {
 				IAgent a = getPlayers(ag).get(playerName);
 				if (a == null) {
 					getPlayers(ag).remove(playerName);
@@ -1133,37 +1134,41 @@ public class AbstractUnityLinker extends GamlAgent {
 	 *            the scope
 	 */
 	private void sendCurrentMessage(final IScope scope) {
-		if(currentMessage == null) {
+		if (currentMessage == null) {
 			return;
 		}
 		PlatformAgent pa = GAMA.getPlatformAgent();
-		String mes = "";
-		if (getUseMiddleware(getAgent())) {
-			
-			mes = SerialisationOperators.toJson(scope, currentMessage, false);
-			
+		IAgent ag = getAgent();
+		if (getUseMiddleware(ag)) {
+			String mes = SerialisationOperators.toJson(scope, currentMessage, false);
 			pa.sendMessage(scope, ConstantExpressionDescription.createNoCache(mes));
 		} else {
+			String sep = getEndMessageSymbol(ag);
+			if (sep == null || sep.isEmpty()) { sep = "|||"; }
+			StringBuilder mesBuilder = new StringBuilder();
 			Iterator<IMap> it =
 					(Iterator<IMap>) ((IList<IMap>) currentMessage.get(CONTENTS)).iterable(scope).iterator();
 			while (it.hasNext()) {
 				IMap v = it.next();
 				Object c = v.get(CONTENT_MESSAGE);
-				mes += SerialisationOperators.toJson(scope, c, false) + "|||";
+				mesBuilder.append(SerialisationOperators.toJson(scope, c, false)).append(sep);
 			}
+			String mes = mesBuilder.toString();
 			if (!mes.isBlank() && !"{}".equals(mes)) {
 				try {
 					pa.sendMessage(scope, ConstantExpressionDescription.createNoCache(mes));
 				} catch (WebsocketNotConnectedException e) {
-					if (!getUseMiddleware(getAgent())) {
-						getPlayers(pa).get(0).dispose();
-						getPlayers(pa).clear();
+					IMap<String, IAgent> players = getPlayers(ag);
+					if (players != null && !players.isEmpty()) {
+						for (IAgent p : new ArrayList<>(players.values())) {
+							if (p != null) { p.dispose(); }
+						}
+						players.clear();
 					}
 				}
 			}
 		}
 		currentMessage.clear();
-
 	}
 
 	
@@ -1225,23 +1230,29 @@ public class AbstractUnityLinker extends GamlAgent {
 		IAgent ag = getAgent();
 		IList<IAgent> players = (IList) scope.getListArg("players");
 		IMap mes = (IMap) scope.getArg("mes", IType.MAP);
-
-		IMap message = GamaMapFactory.create();
-		message.put(CONTENTS, GamaListFactory.create());
-		message.put(TYPE, OUTPUT);
-
-		IMap newMessage = GamaMapFactory.create();
-
-		IList<String> recipients = GamaListFactory.create();
-		for (IAgent a : players) { recipients.add(a.getName()); }
-		newMessage.put(ID, recipients);
-		newMessage.put(CONTENT_MESSAGE, mes);
-		((IList) message.get(CONTENTS)).add(newMessage);
-
 		PlatformAgent pa = GAMA.getPlatformAgent();
-		String mesStr = SerialisationOperators.toJson(scope, message, false);
-		pa.sendMessage(scope, ConstantExpressionDescription.createNoCache(mesStr));
 
+		if (getUseMiddleware(ag)) {
+			IMap message = GamaMapFactory.create();
+			message.put(CONTENTS, GamaListFactory.create());
+			message.put(TYPE, OUTPUT);
+
+			IMap newMessage = GamaMapFactory.create();
+
+			IList<String> recipients = GamaListFactory.create();
+			for (IAgent a : players) { recipients.add(a.getName()); }
+			newMessage.put(ID, recipients);
+			newMessage.put(CONTENT_MESSAGE, mes);
+			((IList) message.get(CONTENTS)).add(newMessage);
+
+			String mesStr = SerialisationOperators.toJson(scope, message, false);
+			pa.sendMessage(scope, ConstantExpressionDescription.createNoCache(mesStr));
+		} else {
+			String sep = getEndMessageSymbol(ag);
+			if (sep == null || sep.isEmpty()) { sep = "|||"; }
+			String mesStr = SerialisationOperators.toJson(scope, mes, false) + sep;
+			pa.sendMessage(scope, ConstantExpressionDescription.createNoCache(mesStr));
+		}
 	}
 	
 	@action (
@@ -1253,13 +1264,12 @@ public class AbstractUnityLinker extends GamlAgent {
 			doc = { @doc (
 					value = "put an end to the game and restart the game") })
 	public void primEndOfGame(final IScope scope) {
-		currentMessage.clear();
+		if (currentMessage != null) { currentMessage.clear(); }
 		String message = scope.getStringArg("mes");
 		IAgent ag = getAgent();
 		IMap<String, Object> toSend = GamaMapFactory.create();
-		Set<String> players = getPlayers(ag).keySet();
 
-		for (String playerName : players) {
+		for (String playerName : new ArrayList<>(getPlayers(ag).keySet())) {
 			IAgent player = getPlayers(ag).get(playerName);
 			if (player == null) {
 				getPlayers(ag).remove(playerName);
@@ -1292,9 +1302,9 @@ public class AbstractUnityLinker extends GamlAgent {
 	public void primSentWorld(final IScope scope) throws GamaRuntimeException {
 		IAgent ag = getAgent();
 		IMap<String, Object> toSend = GamaMapFactory.create();
-		Set<String> players = getPlayers(ag).keySet();
+		List<String> playerNames = new ArrayList<>(getPlayers(ag).keySet());
 
-		for (String playerName : players) {
+		for (String playerName : playerNames) {
 			if (playersInitialized == null || !playersInitialized.contains(playerName)) continue;
 			IAgent player = getPlayers(ag).get(playerName);
 			if (player == null) {
@@ -1302,63 +1312,69 @@ public class AbstractUnityLinker extends GamlAgent {
 				continue;
 			}
 			IList<IShape> geomsKeep = getGeometriesToKeep(ag);
-			
-			
-			
-			IMap<IShape, UnityProperties> geoms = getGeometriesToSend(ag);
-						
-				
-				if (propertiesForPlayer !=null && !propertiesForPlayer.isEmpty() && getPlayers(ag).size() > 1) {
-					if (geoms == null) {
-						geoms = GamaMapFactory.create();
-					} else {
-						geoms = geoms.copy(scope);
-					}
-					for (IAgent p : getPlayers(ag).getValues()) {
-						if (!p.getName().equals(playerName)) {
-							UnityProperties up = propertiesForPlayer.get(p.getName());
-							if (up != null) {
-								geoms.put(p, up);
-								
-							}
+			IMap<IShape, UnityProperties> baseGeoms = getGeometriesToSend(ag);
+			IMap<IShape, UnityProperties> geoms = baseGeoms;
+			boolean copiedGeoms = false;
+
+			if (propertiesForPlayer != null && !propertiesForPlayer.isEmpty() && getPlayers(ag).size() > 1) {
+				geoms = (geoms == null) ? GamaMapFactory.create() : geoms.copy(scope);
+				copiedGeoms = true;
+				for (IAgent p : getPlayers(ag).getValues()) {
+					if (p != null && !p.getName().equals(playerName)) {
+						UnityProperties up = propertiesForPlayer.get(p.getName());
+						if (up != null) {
+							geoms.put(p, up);
 						}
 					}
 				}
-				if (geoms != null) {
-					boolean filterDist = player
-							.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_PERCEPTION_RADIUS) != null
-							&& (Double) player.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_PERCEPTION_RADIUS) > 0;
+			}
 
-					boolean filterProx = player.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_MIN_DIST) != null
-							&& (Double) player.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_MIN_DIST) > 0;
+			if (geoms != null && !geoms.isEmpty()) {
+				boolean filterDist = player
+						.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_PERCEPTION_RADIUS) != null
+						&& (Double) player.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_PERCEPTION_RADIUS) > 0;
 
-					if (filterDist || filterProx) {
-						IList<IShape> geomsPl = GamaListFactory.create();
-						geomsPl.addAll(geoms.keySet());
-						if (filterDist) {
-							geomsPl = (IList<IShape>) doAction1Arg(scope, "filter_distance", "geometries", geomsPl);
-						}
-						if (filterProx) {
-							geomsPl = (IList<IShape>) doAction1Arg(scope, "filter_overlapping", "geometries", geomsPl);
-						}
-						geoms = GamaMapFactory.create();
-						IMap<IShape, UnityProperties> geoms2 = getGeometriesToSend(ag);
+				boolean filterProx = player.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_MIN_DIST) != null
+						&& (Double) player.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_MIN_DIST) > 0;
 
-						for (IShape s : geomsPl) { geoms.put(s, geoms2.get(s)); }
+				if (filterDist || filterProx) {
+					IList<IShape> geomsPl = GamaListFactory.create();
+					geomsPl.addAll(geoms.keySet());
+					if (filterDist) {
+						geomsPl = (IList<IShape>) doAction2Arg(scope, "filter_distance", "geometries", geomsPl,
+								"player", player);
 					}
-
-					doAction4Arg(scope, "send_geometries", "player", player, "geoms", geoms, "update_position",
-							getNewPlayerPosition(ag) !=null	&& getNewPlayerPosition(ag).get(player.getName()) !=null&&!getNewPlayerPosition(ag).get(player.getName()).isEmpty(), "is_init", false);
-
+					if (filterProx) {
+						geomsPl = (IList<IShape>) doAction2Arg(scope, "filter_overlapping", "geometries", geomsPl,
+								"player", player);
+					}
+					IMap<IShape, UnityProperties> sourceGeoms = geoms;
+					geoms = GamaMapFactory.create();
+					copiedGeoms = true;
+					for (IShape s : geomsPl) { geoms.put(s, sourceGeoms.get(s)); }
 				}
-				if (geomsKeep != null && !geomsKeep.isEmpty()) {
-					if (geoms == null) 
-						geoms = GamaMapFactory.create();
-					for(IShape s : geomsKeep)
-						geoms.put(s, null);
+			}
+
+			// Include geometries_to_keep (mapped to null property -> keepNames in Unity) BEFORE sending geometries.
+			if (geomsKeep != null && !geomsKeep.isEmpty()) {
+				if (geoms == null) {
+					geoms = GamaMapFactory.create();
+				} else if (!copiedGeoms) {
+					geoms = geoms.copy(scope);
 				}
-			
-			if (! toSend.isEmpty())
+				for (IShape s : geomsKeep) {
+					geoms.put(s, null);
+				}
+			}
+
+			if (geoms != null) {
+				doAction4Arg(scope, "send_geometries", "player", player, "geoms", geoms, "update_position",
+						getNewPlayerPosition(ag) != null && getNewPlayerPosition(ag).get(player.getName()) != null
+								&& !getNewPlayerPosition(ag).get(player.getName()).isEmpty(),
+						"is_init", false);
+			}
+
+			if (!toSend.isEmpty())
 				addToCurrentMessage(scope, buildPlayerListfor1Player(scope, player), toSend);
 
 			doAction1Arg(scope, "after_sending_world", "map_to_send", toSend);
@@ -1369,7 +1385,7 @@ public class AbstractUnityLinker extends GamlAgent {
 			getGeometriesToKeep(ag).clear();
 		if (getAttributesToSend(ag) != null)
 			getAttributesToSend(ag).clear();
-		
+
 	}
 	
 	@action (
@@ -1571,19 +1587,22 @@ public class AbstractUnityLinker extends GamlAgent {
 		
 		List<Map<String, Object>> atts = new ArrayList<>();
 		IMap<IShape, IMap<String,Object>> attributes = getAttributesToSend(ag);
-		
+		boolean hasAttributes = attributes != null && !attributes.isEmpty();
+
 		for (IShape g : geoms.keySet()) {
 			UnityProperties up = geoms.get(g);
 			String name = getName(g, up);
-			
+
 			if (up == null) {
 				namesToKeep.add(name);
 				continue;
 			}
-				
+
 			names.add(name);
-			IMap<String,Object> obj = attributes.get(g);
-			atts.add(obj == null ? GamaMapFactory.create(): obj);
+			if (hasAttributes) {
+				IMap<String,Object> obj = attributes.get(g);
+				atts.add(obj == null ? GamaMapFactory.create() : obj);
+			}
 			
 			propertyID.add(up.getId());
 			boolean hp = up.getAspect().isPrefabAspect();
@@ -1784,7 +1803,7 @@ public class AbstractUnityLinker extends GamlAgent {
 		int valMax = maxV != null ? ((int) maxV.doubleValue()) : -1 * Integer.MAX_VALUE;
 		List<Map<String,List<Integer>>> mat = new ArrayList<>();
 		for (int i = 0; i < size; i++) {
-			Map<String,List<Integer>> row = new Hashtable<>();
+			Map<String,List<Integer>> row = new HashMap<>(1);
 			List<Integer> v = new ArrayList<>();
 			row.put("h", v);
 			for (int j = 0; j < size; j++) {
@@ -1868,12 +1887,12 @@ public class AbstractUnityLinker extends GamlAgent {
 		int num_rows = matrix != null ? matrix.numRows : field.numRows;
 		int num_cols = matrix != null ? matrix.numCols : field.numCols;
 		int valMax = -1 * Integer.MAX_VALUE;
-		List<Map<String,List<Integer>>> mat = new ArrayList<>();
-		for (int i = 0; i < num_cols; i++) {
-			Map<String,List<Integer>> row = new Hashtable<>();
-			List<Integer> v = new ArrayList<>();
+		List<Map<String,List<Integer>>> mat = new ArrayList<>(num_rows);
+		for (int i = 0; i < num_rows; i++) {
+			Map<String,List<Integer>> row = new HashMap<>(1);
+			List<Integer> v = new ArrayList<>(num_cols);
 			row.put("h", v);
-			for (int j = 0; j < num_rows; j++) {
+			for (int j = 0; j < num_cols; j++) {
 				int dX = j;
 				int dY = i;
 				
@@ -2057,13 +2076,21 @@ public class AbstractUnityLinker extends GamlAgent {
 			doc = { @doc (
 					value = "Create a new unity player agent") })
 	public void primInitPlayer(final IScope scope) throws GamaRuntimeException {
-		IMap<String, IAgent> players = getPlayers(getAgent());
-		for(String id : new ArrayList<String>(players.keySet())) {
-			if (players.get(id).dead()) {
+		IAgent ag = getAgent();
+		IMap<String, IAgent> players = getPlayers(ag);
+		for (String id : new ArrayList<String>(players.keySet())) {
+			IAgent existing = players.get(id);
+			if (existing == null || existing.dead()) {
 				players.remove(id);
+				if (playersInitialized != null) { playersInitialized.remove(id); }
+				if (propertiesForPlayer != null) { propertiesForPlayer.remove(id); }
+				if (getNewPlayerPosition(ag) != null) { getNewPlayerPosition(ag).remove(id); }
+				if (existing != null) {
+					if (getReadyToMovePlayers(ag) != null) { getReadyToMovePlayers(ag).remove(existing); }
+					if (getReadyToSendGeometries(ag) != null) { getReadyToSendGeometries(ag).remove(existing); }
+				}
 			}
 		}
-		IAgent ag = getAgent();
 		String id = scope.getStringArg("id");
 
 		ISpecies sp = Cast.asSpecies(scope, getPlayerSpecies(ag));
@@ -2119,11 +2146,14 @@ public class AbstractUnityLinker extends GamlAgent {
 		IAgent ag = getAgent();
 		Map gb = getBackgroundGeometries(ag);
 		UnityProperties property = (UnityProperties) scope.getArg("property",UnityPropertiesType.UNITYPROPERTIESTYPE_ID);
-		if (geometriesToFollow == null) { geometriesToFollow = GamaMapFactory.create(); }
+		boolean follow = property != null && property.isToFollow();
+		if (follow && geometriesToFollow == null) { geometriesToFollow = GamaMapFactory.create(); }
 		for (IShape s : geometries) {
 			gb.put(s, property);
-			String name = s instanceof IAgent ? ((IAgent) s).getName() : (String) s.getAttribute("name");
-			if (!geometriesToFollow.containsKey(name)) { geometriesToFollow.put(name, s); }
+			if (follow) {
+				String name = getName(s, property);
+				if (!geometriesToFollow.containsKey(name)) { geometriesToFollow.put(name, s); }
+			}
 		}
 	}
 
@@ -2160,7 +2190,8 @@ public class AbstractUnityLinker extends GamlAgent {
 		Map gas = getAttributesToSend(ag);
 		Map<String, IList> attributes = scope.hasArg("attributes") ? Cast.asMap(scope, scope.getArg("attributes", IType.MAP), false): null;
 		UnityProperties property = (UnityProperties) scope.getArg("property", UnityPropertiesType.UNITYPROPERTIESTYPE_ID);
-		if (geometriesToFollow == null) { geometriesToFollow = GamaMapFactory.create(); }
+		boolean follow = property != null && property.isToFollow();
+		if (follow && geometriesToFollow == null) { geometriesToFollow = GamaMapFactory.create(); }
 		int cpt = 0;
 		for (IShape s : geometries) {
 			gts.put(s, property);
@@ -2173,8 +2204,10 @@ public class AbstractUnityLinker extends GamlAgent {
 				gas.put(s, vals);
 				
 			}
-			String name = s instanceof IAgent ? ((IAgent) s).getName() : (String) s.getAttribute("name");
-			if (!geometriesToFollow.containsKey(name)) { geometriesToFollow.put(name, s); }
+			if (follow) {
+				String name = getName(s, property);
+				if (!geometriesToFollow.containsKey(name)) { geometriesToFollow.put(name, s); }
+			}
 		}
 	}
 	
@@ -2190,13 +2223,13 @@ public class AbstractUnityLinker extends GamlAgent {
 	public void primAddGeometriesToKeep(final IScope scope) throws GamaRuntimeException {
 		IList<IShape> geometries = Cast.asList(scope, scope.getListArg("geometries"));
 		IAgent ag = getAgent();
-		Map gts = getGeometriesToSend(ag);
-		UnityProperties property = (UnityProperties) scope.getArg("property", UnityPropertiesType.UNITYPROPERTIESTYPE_ID);
-		if (geometriesToFollow == null) { geometriesToFollow = GamaMapFactory.create(); }
+		IList<IShape> gtk = getGeometriesToKeep(ag);
+		if (gtk == null) {
+			gtk = GamaListFactory.create();
+			setGeometriesToKeep(ag, gtk);
+		}
 		for (IShape s : geometries) {
-			gts.put(s, property);
-			String name = s instanceof IAgent ? ((IAgent) s).getName() : (String) s.getAttribute("name");
-			if (!geometriesToFollow.containsKey(name)) { geometriesToFollow.put(name, s); }
+			gtk.add(s);
 		}
 	}
 	
@@ -2237,32 +2270,34 @@ public class AbstractUnityLinker extends GamlAgent {
 		}
 		
 		List<Map<String, Object>> parameterToSend = new ArrayList<>();
-		for (String pId : parameters.keySet()) {
-			Object v = parameters.get(pId);
-			GamaMap<String, Object> param = (GamaMap<String, Object>) GamaMapFactory.create();
-			
-			if (v instanceof Double) {
-				Float f = Double.valueOf((Double)v).floatValue();
-				param.put("key", pId);
-				param.put("floatVal", f);
-				param.put("type", "float");
-			} else if (v instanceof Integer){
-				param.put("key", pId);
-				param.put("intVal", v);				
-				param.put("type", "int");
-			} else if (v instanceof Boolean){
-				param.put("key", pId);
-				param.put("boolVal", v);
-				param.put("type", "bool");
+		if (parameters != null) {
+			for (String pId : parameters.keySet()) {
+				Object v = parameters.get(pId);
+				GamaMap<String, Object> param = (GamaMap<String, Object>) GamaMapFactory.create();
+				
+				if (v instanceof Double) {
+					Float f = Double.valueOf((Double)v).floatValue();
+					param.put("key", pId);
+					param.put("floatVal", f);
+					param.put("type", "float");
+				} else if (v instanceof Integer){
+					param.put("key", pId);
+					param.put("intVal", v);				
+					param.put("type", "int");
+				} else if (v instanceof Boolean){
+					param.put("key", pId);
+					param.put("boolVal", v);
+					param.put("type", "bool");
+				}
+				parameterToSend.add(param);
 			}
-			parameterToSend.add(param);
 		}
 		
 		IList<String> plStr = GamaListFactory.create();
 		for (IAgent p: players) plStr.add(p.getName());
 		
 		
-		toSend.put("triggers", new ArrayList<String>(triggers));
+		toSend.put("triggers", triggers != null ? new ArrayList<String>(triggers) : new ArrayList<String>());
 		toSend.put("names", names);
 		toSend.put("parameters", parameterToSend);
 		addToCurrentMessage(scope,plStr, toSend);
@@ -2301,6 +2336,7 @@ public class AbstractUnityLinker extends GamlAgent {
 		String ids = scope.getStringArg("ids");
 		String points = scope.getStringArg("points");
 
+		if (geometriesToFollow == null || geometriesToFollow.isEmpty()) return;
 		if (sep == null || ids == null || points == null || sep.isBlank() || ids.isBlank() || points.isBlank()) return;
 		List<String> idsStr = Strings.split(ids, sep);
 		int precision = getPrecision(ag);
@@ -2310,6 +2346,7 @@ public class AbstractUnityLinker extends GamlAgent {
 		for (int i = 0; i < nb; i++) {
 			String id = idsStr.get(i);
 			if (id.isBlank()) { continue; }
+			if (cpt + 2 >= ptsStr.size()) { break; }
 			IShape geom = geometriesToFollow.get(id);
 			if (geom != null) {
 				double x = (0.0 + Integer.valueOf(ptsStr.get(cpt))) / precision;
@@ -2347,9 +2384,12 @@ public class AbstractUnityLinker extends GamlAgent {
 	public IList<IShape> primFilterDistance(final IScope scope) throws GamaRuntimeException {
 		IAgent player = (IAgent) scope.getArg("player", IType.AGENT);
 		IList<IShape> geoms = GamaListFactory.create();
-		geoms.addAll((IList<IShape>) scope.getArg("geometries", IType.GEOMETRY));
+		IList<IShape> rawGeoms = (IList<IShape>) scope.getArg("geometries", IType.LIST);
+		if (rawGeoms != null) { geoms.addAll(rawGeoms); }
+		if (player == null || geoms.isEmpty()) return geoms;
 
 		Double dist = (Double) player.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_PERCEPTION_RADIUS);
+		if (dist == null || dist <= 0.0) return geoms;
 		return (IList<IShape>) SpatialQueries.overlapping(scope, geoms,
 				SpatialTransformations.enlarged_by(scope, player, dist));
 	}
@@ -2379,14 +2419,23 @@ public class AbstractUnityLinker extends GamlAgent {
 	public IList<IShape> primFilterOverlapping(final IScope scope) throws GamaRuntimeException {
 		IAgent player = (IAgent) scope.getArg("player", IType.AGENT);
 		IList<IShape> geoms = GamaListFactory.create();
-		geoms.addAll((IList<IShape>) scope.getArg("geometries", IType.GEOMETRY));
+		IList<IShape> rawGeoms = (IList<IShape>) scope.getArg("geometries", IType.LIST);
+		if (rawGeoms != null) { geoms.addAll(rawGeoms); }
+		if (player == null || geoms.isEmpty()) return geoms;
 
-		IList<IShape> toRemove = GamaListFactory.create();
+		Double dist = (Double) player.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_MIN_DIST);
+		if (dist == null || dist <= 0.0) return geoms;
+
+		Set<IShape> toRemove = new HashSet<>();
 		for (IShape g : geoms) {
 			if (!toRemove.contains(g)) {
-				Double dist = (Double) player.getAttribute(AbstractUnityPlayer.PLAYER_AGENTS_MIN_DIST);
-				toRemove.addAll(
-						SpatialQueries.overlapping(scope, geoms, SpatialTransformations.enlarged_by(scope, player, dist)));
+				IList<IShape> nearby = (IList<IShape>) SpatialQueries.overlapping(scope, geoms,
+						SpatialTransformations.enlarged_by(scope, g, dist));
+				if (nearby != null) {
+					for (IShape other : nearby) {
+						if (other != g) { toRemove.add(other); }
+					}
+				}
 			}
 		}
 		geoms.removeAll(toRemove);
@@ -2554,7 +2603,7 @@ public class AbstractUnityLinker extends GamlAgent {
 		IAgent thePlayer = getPlayers(ag).get(scope.getStringArg("id"));
 		if (thePlayer == null) return;
 		getNewPlayerPosition(ag).put(thePlayer.getName(), GamaListFactory.create());
-		if (!getReadyToMovePlayers(ag).contains(thePlayer.getName())) { getReadyToMovePlayers(ag).add(thePlayer); }
+		if (!getReadyToMovePlayers(ag).contains(thePlayer)) { getReadyToMovePlayers(ag).add(thePlayer); }
 
 	}
 
@@ -2672,6 +2721,7 @@ public class AbstractUnityLinker extends GamlAgent {
 		toSend.put("maxy", player.getAttribute(AbstractUnityPlayer.MOVEMENT_MAX_Y));
 		toSend.put("cameraclippingnear", player.getAttribute(AbstractUnityPlayer.CAMERA_CLIPPING_PLANES_NEAR));
 		toSend.put("cameraclippingfar", player.getAttribute(AbstractUnityPlayer.CAMERA_CLIPPING_PLANES_FAR));
+		toSend.put("strafe", player.getAttribute(AbstractUnityPlayer.X_MOVEMENT_STRAFE));
 		
 		toSend.put("minPlayerUpdateDuration", getMinPlayerPoisitionUpdateDuration(ag) * precision);
 		doAction2Arg(scope, "add_to_send_parameter", "player", player, "map_to_send", toSend);
